@@ -38,6 +38,7 @@ export interface UiState {
   adminTab: AdminTab;
   showGuideModal: boolean;
   guideOs: GuideOsTab;
+  pendingConfirmKey: string | null;
   latestInvite: CreateMemberResponse | null;
   toast: string | null;
 }
@@ -362,26 +363,26 @@ function renderGuideModal(state: UiState): string {
 
   return `
     <div class="overlay" data-overlay-close="guide">
-      <div class="modal-card" onclick="event.stopPropagation()">
+      <div class="modal-card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
           <div>
             <h3 style="font-size:15px;font-weight:600">${zh ? "家庭成员 30 秒无感接入指南" : "30-Second Member Onboarding Guide"}</h3>
             <div style="font-size:11.5px;color:var(--muted)">${zh ? "单文件约 2.5MB · 零运行时依赖 · 100% 符合 Google ToS" : "~2.5MB single binary · zero runtime dependencies · 100% ToS compliant"}</div>
           </div>
-          <button class="btn btn-sm" data-action="close-guide">✕</button>
+          <button type="button" class="btn btn-sm" data-action="close-guide">✕</button>
         </div>
 
         <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">1. ${zh ? "下载对应系统单二进制客户端" : "Install the single-binary CLI"}</div>
         <div class="seg-group" style="margin-bottom:8px;flex-wrap:wrap;height:auto;padding:3px">
-          <button class="${state.guideOs === "darwin-arm64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="darwin-arm64">macOS Apple Silicon</button>
-          <button class="${state.guideOs === "darwin-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="darwin-x64">macOS Intel</button>
-          <button class="${state.guideOs === "linux-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="linux-x64">Linux x64</button>
-          <button class="${state.guideOs === "linux-arm64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="linux-arm64">Linux ARM64</button>
-          <button class="${state.guideOs === "win-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="win-x64">Windows x64</button>
+          <button type="button" class="${state.guideOs === "darwin-arm64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="darwin-arm64">macOS Apple Silicon</button>
+          <button type="button" class="${state.guideOs === "darwin-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="darwin-x64">macOS Intel</button>
+          <button type="button" class="${state.guideOs === "linux-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="linux-x64">Linux x64</button>
+          <button type="button" class="${state.guideOs === "linux-arm64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="linux-arm64">Linux ARM64</button>
+          <button type="button" class="${state.guideOs === "win-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="win-x64">Windows x64</button>
         </div>
         <div class="code-line" style="margin-bottom:14px">
           <code>${escapeHtml(installCmd)}</code>
-          <button class="btn btn-sm btn-primary" data-copy="${escapeHtml(installCmd)}">${zh ? "复制" : "Copy"}</button>
+          <button type="button" class="btn btn-sm btn-primary" data-copy="${escapeHtml(installCmd)}">${zh ? "复制" : "Copy"}</button>
         </div>
 
         <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">2. ${zh ? "粘贴管理员发来的专属入组命令" : "Run your invite join command"}</div>
@@ -417,7 +418,7 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
             </div>
             <div class="code-line">
               <code>${escapeHtml(joinCmd)}</code>
-              <button class="btn btn-sm btn-primary" data-copy="${escapeHtml(joinCmd)}">${zh ? "一键复制" : "Copy"}</button>
+              <button type="button" class="btn btn-sm btn-primary" data-copy="${escapeHtml(joinCmd)}">${zh ? "一键复制" : "Copy"}</button>
             </div>
           </div>
         `;
@@ -430,8 +431,9 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
   if (activeTab === "members" && isAdmin) {
     paneTitle = zh ? "家庭组成员与邀请码管理" : "Family Members & Invites";
     const rows = board.members
-      .map(
-        (m) => `
+      .map((m) => {
+        const confirming = state.pendingConfirmKey === `member:${m.id}`;
+        return `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid var(--hairline);border-radius:8px;background:var(--canvas-soft);margin-bottom:7px">
             <div style="display:flex;align-items:center;gap:8px;min-width:0">
               <span class="dot" style="width:9px;height:9px;background:${escapeHtml(m.color)}"></span>
@@ -441,12 +443,12 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
               </div>
             </div>
             <div style="display:flex;gap:6px;flex-shrink:0">
-              <button class="btn btn-sm" data-action="rotate-token" data-id="${escapeHtml(m.id)}">${zh ? "重置邀请码" : "Reset Invite"}</button>
-              <button class="btn btn-sm btn-danger" data-action="remove-member" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">${zh ? "移除" : "Remove"}</button>
+              <button type="button" class="btn btn-sm" data-action="rotate-token" data-id="${escapeHtml(m.id)}">${zh ? "重置邀请码" : "Reset Invite"}</button>
+              <button type="button" class="btn btn-sm ${confirming ? "btn-primary" : "btn-danger"}" data-action="remove-member" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">${confirming ? (zh ? "确认移除?" : "Confirm?") : zh ? "移除" : "Remove"}</button>
             </div>
           </div>
-        `,
-      )
+        `;
+      })
       .join("");
 
     paneBody = `
@@ -494,8 +496,9 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
       .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
       .join("");
     const userRows = state.webUsers
-      .map(
-        (u) => `
+      .map((u) => {
+        const confirming = state.pendingConfirmKey === `user:${u.id}`;
+        return `
           <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 11px;border:1px solid var(--hairline);border-radius:8px;background:var(--canvas-soft);margin-bottom:6px">
             <div>
               <strong class="mono">${escapeHtml(u.username)}</strong>
@@ -505,11 +508,11 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
             ${
               board.viewer.username === u.username
                 ? `<span class="ntag ntag-tier">${zh ? "当前会话" : "Current"}</span>`
-                : `<button class="btn btn-sm btn-danger" data-action="delete-web-user" data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">${zh ? "删除" : "Delete"}</button>`
+                : `<button type="button" class="btn btn-sm ${confirming ? "btn-primary" : "btn-danger"}" data-action="delete-web-user" data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">${confirming ? (zh ? "确认删除?" : "Confirm?") : zh ? "删除" : "Delete"}</button>`
             }
           </div>
-        `,
-      )
+        `;
+      })
       .join("");
 
     paneBody = `
@@ -585,7 +588,7 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
 
   return `
     <div class="overlay" data-overlay-close="manage">
-      <div class="settings-modal" onclick="event.stopPropagation()">
+      <div class="settings-modal">
         <aside class="settings-sidebar">
           <div>
             <div class="sidebar-head">
@@ -595,23 +598,23 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
             <nav class="sidebar-nav">
               ${
                 isAdmin
-                  ? `<button class="${activeTab === "members" ? "active" : ""}" data-admin-tab="members"><span>${zh ? "成员与邀请" : "Members & Invites"}</span><span class="mono" style="font-size:11px;color:var(--muted)">${board.members.length}/6</span></button>
-                     <button class="${activeTab === "web-users" ? "active" : ""}" data-admin-tab="web-users"><span>${zh ? "网页登录账号" : "Web Accounts"}</span><span class="mono" style="font-size:11px;color:var(--muted)">${state.webUsers.length}</span></button>
-                     <button class="${activeTab === "settings" ? "active" : ""}" data-admin-tab="settings"><span>${zh ? "看板设置" : "Board Settings"}</span></button>`
+                  ? `<button type="button" class="${activeTab === "members" ? "active" : ""}" data-admin-tab="members"><span>${zh ? "成员与邀请" : "Members & Invites"}</span><span class="mono" style="font-size:11px;color:var(--muted)">${board.members.length}/6</span></button>
+                     <button type="button" class="${activeTab === "web-users" ? "active" : ""}" data-admin-tab="web-users"><span>${zh ? "网页登录账号" : "Web Accounts"}</span><span class="mono" style="font-size:11px;color:var(--muted)">${state.webUsers.length}</span></button>
+                     <button type="button" class="${activeTab === "settings" ? "active" : ""}" data-admin-tab="settings"><span>${zh ? "看板设置" : "Board Settings"}</span></button>`
                   : ""
               }
-              <button class="${activeTab === "password" ? "active" : ""}" data-admin-tab="password"><span>${zh ? "修改密码" : "Password"}</span></button>
+              <button type="button" class="${activeTab === "password" ? "active" : ""}" data-admin-tab="password"><span>${zh ? "修改密码" : "Password"}</span></button>
             </nav>
           </div>
           <div>
-            <button class="btn btn-danger" style="width:100%;justify-content:center;border:1px solid var(--hairline)" data-action="logout">${zh ? "退出登录" : "Sign Out"}</button>
+            <button type="button" class="btn btn-danger" style="width:100%;justify-content:center;border:1px solid var(--hairline)" data-action="logout">${zh ? "退出登录" : "Sign Out"}</button>
             <div style="font-size:10.5px;color:var(--muted);text-align:center;margin-top:8px" class="mono">agy-board v${escapeHtml(board.serverVersion)}</div>
           </div>
         </aside>
         <div class="settings-main">
           <div class="settings-topbar">
             <span class="settings-pane-title">${paneTitle}</span>
-            <button class="btn btn-sm" data-action="close-manage">✕</button>
+            <button type="button" class="btn btn-sm" data-action="close-manage">✕</button>
           </div>
           <div class="settings-body">
             ${paneBody}
@@ -1045,7 +1048,7 @@ export function renderApp(state: UiState): string {
         <div class="brand-cluster">
           <span class="brand-mark">${BRAND_MARK_SVG}</span>
           <span class="brand-title">${escapeHtml(board.boardTitle)}</span>
-          <span class="version-pill">v${escapeHtml(board.serverVersion)}</span>
+          <button type="button" class="version-pill" data-action="open-guide" style="cursor:pointer">v${escapeHtml(board.serverVersion)}</button>
           <div class="sync-pill">
             <span class="sync-dot ${state.loading ? "fetching" : state.refreshSec === 0 ? "paused" : ""}"></span>
             <span>${escapeHtml(state.lastSyncedClock || "--:--:--")}</span>
@@ -1056,30 +1059,30 @@ export function renderApp(state: UiState): string {
               <option value="60" ${state.refreshSec === 60 ? "selected" : ""}>60s</option>
               <option value="0" ${state.refreshSec === 0 ? "selected" : ""}>${zh ? "暂停" : "Off"}</option>
             </select>
-            <button class="icon-refresh ${state.loading ? "spinning" : ""}" data-action="refresh" title="${zh ? "立即刷新" : "Refresh now"}">${REFRESH_ICON_SVG}</button>
+            <button type="button" class="icon-refresh ${state.loading ? "spinning" : ""}" data-action="refresh" title="${zh ? "立即刷新" : "Refresh now"}">${REFRESH_ICON_SVG}</button>
           </div>
         </div>
 
         <div class="header-controls">
           <div class="seg-group">
-            <button class="${state.period === "today" ? "active" : ""}" data-period="today">${zh ? `今日 · ${todayMd}` : `Today · ${todayMd}`}</button>
-            <button class="${state.period === "7d" ? "active" : ""}" data-period="7d">${zh ? "近 7 天" : "7 Days"}</button>
-            <button class="${state.period === "30d" ? "active" : ""}" data-period="30d">${zh ? "近 30 天" : "30 Days"}</button>
+            <button type="button" class="${state.period === "today" ? "active" : ""}" data-period="today">${zh ? `今日 · ${todayMd}` : `Today · ${todayMd}`}</button>
+            <button type="button" class="${state.period === "7d" ? "active" : ""}" data-period="7d">${zh ? "近 7 天" : "7 Days"}</button>
+            <button type="button" class="${state.period === "30d" ? "active" : ""}" data-period="30d">${zh ? "近 30 天" : "30 Days"}</button>
           </div>
           <div class="seg-group">
-            <button class="${state.sourceFilter === "all" ? "active" : ""}" data-source="all">${zh ? "全部" : "All"}</button>
-            <button class="${state.sourceFilter === "desktop" ? "active" : ""}" data-source="desktop">${zh ? "桌面 IDE" : "Desktop IDE"}</button>
-            <button class="${state.sourceFilter === "cli" ? "active" : ""}" data-source="cli">CLI</button>
+            <button type="button" class="${state.sourceFilter === "all" ? "active" : ""}" data-source="all">${zh ? "全部" : "All"}</button>
+            <button type="button" class="${state.sourceFilter === "desktop" ? "active" : ""}" data-source="desktop">${zh ? "桌面 IDE" : "Desktop IDE"}</button>
+            <button type="button" class="${state.sourceFilter === "cli" ? "active" : ""}" data-source="cli">CLI</button>
           </div>
         </div>
 
         <div class="header-actions">
-          <button class="btn" data-action="open-guide">${zh ? "加入指南" : "Join Guide"}</button>
-          <button class="btn" data-action="export-csv">↓ ${zh ? "导出 CSV" : "Export CSV"}</button>
-          <button class="btn" style="padding:0 8px" data-action="toggle-lang">${zh ? "EN" : "中文"}</button>
-          <button class="btn btn-icon" data-action="toggle-theme" title="${zh ? "切换亮/暗色主题" : "Toggle theme"}">${state.theme === "dark" ? "☀" : "☾"}</button>
+          <button type="button" class="btn" data-action="open-guide">${zh ? "加入指南" : "Join Guide"}</button>
+          <button type="button" class="btn" data-action="export-csv">↓ ${zh ? "导出 CSV" : "Export CSV"}</button>
+          <button type="button" class="btn" style="padding:0 8px" data-action="toggle-lang">${zh ? "EN" : "中文"}</button>
+          <button type="button" class="btn btn-icon" data-action="toggle-theme" title="${zh ? "切换亮/暗色主题" : "Toggle theme"}">${state.theme === "dark" ? "☀" : "☾"}</button>
           <a class="btn btn-icon" href="https://github.com/Kosthi/agy-board" target="_blank" rel="noreferrer" title="GitHub">${GITHUB_ICON_SVG}</a>
-          <button class="btn btn-primary" data-action="open-manage">${zh ? "家庭组管理" : "Family Admin"}</button>
+          <button type="button" class="btn btn-primary" data-action="open-manage">${zh ? "家庭组管理" : "Family Admin"}</button>
         </div>
       </header>
 

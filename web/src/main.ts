@@ -67,11 +67,54 @@ const state: UiState = {
   adminTab: "members",
   showGuideModal: false,
   guideOs: detectDefaultGuideOs(),
+  pendingConfirmKey: null,
   latestInvite: null,
   toast: null,
 };
 
 applyTheme(state.theme);
+
+let confirmTimer: number | undefined;
+function armPendingConfirm(key: string): boolean {
+  if (state.pendingConfirmKey === key) {
+    state.pendingConfirmKey = null;
+    if (confirmTimer) window.clearTimeout(confirmTimer);
+    return true;
+  }
+  state.pendingConfirmKey = key;
+  paint();
+  if (confirmTimer) window.clearTimeout(confirmTimer);
+  confirmTimer = window.setTimeout(() => {
+    state.pendingConfirmKey = null;
+    paint();
+  }, 3500);
+  return false;
+}
+
+async function copyTextReliable(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 let toastTimer: number | undefined;
 function showToast(msg: string): void {
@@ -226,15 +269,19 @@ root.addEventListener("change", (ev) => {
 });
 
 root.addEventListener("click", async (ev) => {
-  const overlayEl = (ev.target as HTMLElement).closest<HTMLElement>("[data-overlay-close]");
-  if (overlayEl && ev.target === overlayEl) {
+  const el = ev.target instanceof Element ? ev.target : null;
+  if (!el) return;
+
+  const overlayEl = el.closest<HTMLElement>("[data-overlay-close]");
+  if (overlayEl && el === overlayEl) {
     if (overlayEl.dataset.overlayClose === "guide") state.showGuideModal = false;
     if (overlayEl.dataset.overlayClose === "manage") state.showManageModal = false;
+    state.pendingConfirmKey = null;
     paint();
     return;
   }
 
-  const target = (ev.target as HTMLElement).closest<HTMLElement>(
+  const target = el.closest<HTMLElement>(
     "[data-period],[data-source],[data-granularity],[data-sort],[data-toggle-member],[data-admin-tab],[data-guide-os],[data-action],[data-copy]",
   );
   if (!target) return;
@@ -273,6 +320,7 @@ root.addEventListener("click", async (ev) => {
 
   if (target.dataset.adminTab) {
     state.adminTab = target.dataset.adminTab as AdminTab;
+    state.pendingConfirmKey = null;
     paint();
     return;
   }
@@ -284,12 +332,14 @@ root.addEventListener("click", async (ev) => {
   }
 
   if (target.dataset.copy) {
-    try {
-      await navigator.clipboard.writeText(target.dataset.copy);
-      showToast(state.lang === "en" ? "Copied to clipboard" : "✅ 已复制到剪贴板");
-    } catch {
-      showToast("请手动选中命令复制");
-    }
+    const ok = await copyTextReliable(target.dataset.copy);
+    showToast(
+      ok
+        ? state.lang === "en"
+          ? "Copied to clipboard"
+          : "✅ 已复制到剪贴板"
+        : "请手动选中命令复制",
+    );
     return;
   }
 
@@ -321,6 +371,7 @@ root.addEventListener("click", async (ev) => {
     paint();
   } else if (action === "close-manage") {
     state.showManageModal = false;
+    state.pendingConfirmKey = null;
     paint();
   } else if (action === "dismiss-invite") {
     state.latestInvite = null;
@@ -335,6 +386,7 @@ root.addEventListener("click", async (ev) => {
     state.webUsers = [];
     state.latestInvite = null;
     state.showManageModal = false;
+    state.pendingConfirmKey = null;
     showToast("已安全退出登录");
     await refreshAll();
   } else if (action === "rotate-token" && target.dataset.id) {
@@ -361,7 +413,7 @@ root.addEventListener("click", async (ev) => {
     }
   } else if (action === "remove-member" && target.dataset.id) {
     const name = target.dataset.name || "该成员";
-    if (!window.confirm(`确定要移除成员「${name}」及其关联网页会话吗？`)) return;
+    if (!armPendingConfirm(`member:${target.dataset.id}`)) return;
     try {
       await removeMember(target.dataset.id);
       showToast(`已移除成员「${name}」`);
@@ -371,7 +423,7 @@ root.addEventListener("click", async (ev) => {
     }
   } else if (action === "delete-web-user" && target.dataset.id) {
     const uname = target.dataset.username || "该账号";
-    if (!window.confirm(`确定要删除网页登录账号「${uname}」吗？`)) return;
+    if (!armPendingConfirm(`user:${target.dataset.id}`)) return;
     try {
       await deleteWebUser(target.dataset.id);
       showToast(`已删除网页登录账号「${uname}」`);
