@@ -1,0 +1,438 @@
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import { sha256Hex } from "../src/crypto.js";
+import type { Env } from "../src/db.js";
+import app from "../src/index.js";
+
+/**
+ * Lightweight in-memory `D1Database` adapter over Node 24's built-in `node:sqlite`
+ * so every Worker SQL query, transaction batch, and conflict clause is verified end-to-end.
+ */
+function createMemoryD1(): D1Database {
+  const sqlite = new DatabaseSync(":memory:");
+
+  class PreparedStmt {
+    constructor(
+      private readonly sql: string,
+      private readonly params: unknown[] = [],
+    ) {}
+
+    bind(...values: unknown[]) {
+      return new PreparedStmt(
+        this.sql,
+        values.map((v) => (v === undefined ? null : v)),
+      );
+    }
+
+    async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+      const stmt = sqlite.prepare(this.sql);
+      const row = stmt.get(...(this.params as never[])) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      if (colName) return (row[colName] as T) ?? null;
+      return row as T;
+    }
+
+    async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+      const stmt = sqlite.prepare(this.sql);
+      const results = stmt.all(...(this.params as never[])) as T[];
+      return {
+        results,
+        success: true,
+        meta: {} as D1Meta & Record<string, unknown>,
+      };
+    }
+
+    async run(): Promise<D1Result> {
+      const stmt = sqlite.prepare(this.sql);
+      stmt.run(...(this.params as never[]));
+      return {
+        results: [],
+        success: true,
+        meta: {} as D1Meta & Record<string, unknown>,
+      };
+    }
+
+    async raw<T = unknown[]>(): Promise<T[]> {
+      const res = await this.all<Record<string, unknown>>();
+      return res.results.map((r) => Object.values(r) as unknown as T);
+    }
+  }
+
+  return {
+    prepare(query: string) {
+      return new PreparedStmt(query) as unknown as D1PreparedStatement;
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      sqlite.exec("BEGIN");
+      try {
+        const out: D1Result<T>[] = [];
+        for (const s of statements) {
+          out.push((await (s as unknown as PreparedStmt).run()) as D1Result<T>);
+        }
+        sqlite.exec("COMMIT");
+        return out;
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async exec(query: string): Promise<D1ExecResult> {
+      sqlite.exec(query);
+      return { count: 1, duration: 0 };
+    },
+    async dump(): Promise<ArrayBuffer> {
+      return new ArrayBuffer(0);
+    },
+  } as unknown as D1Database;
+}
+
+describe("agy-board Cloudflare Worker + D1 API", () => {
+  it("enforces monotonic usage_buckets, masterless ±10m shared-pool consensus, proportional drop_pct attribution, and mismatch safety", async () => {
+    const env: Env = {
+      DB: createMemoryD1(),
+      ADMIN_KEY: "secret_admin_key_123",
+      BOARD_TITLE: "测试家庭共享组",
+    };
+
+    // 1. Admin creates 2 family members (Alice & Bob) with bound Gmail hashes
+    const createAliceRes = await app.request(
+      "https://board.example.com/api/admin/members",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Key": "secret_admin_key_123",
+        },
+        body: JSON.stringify({
+          name: "Alice",
+          role: "admin",
+          email: "Alice@Gmail.com",
+        }),
+      },
+      env,
+    );
+    expect(createAliceRes.status).toBe(200);
+    const aliceCreated = (await createAliceRes.json()) as {
+      ok: boolean;
+      token: string;
+      inviteUri: string;
+      member: { id: string; expectedEmailHash: string; emailHint: string };
+    };
+    expect(aliceCreated.ok).toBe(true);
+    expect(aliceCreated.inviteUri.startsWith("agyboard://join?d=")).toBe(true);
+    expect(aliceCreated.member.emailHint).toBe("al***@gmail.com");
+
+    // Alice (admin role) can invite Bob using her own Bearer token without X-Admin-Key!
+    const bobHash = await sha256Hex("bob@gmail.com");
+    const createBobRes = await app.request(
+      "https://board.example.com/api/admin/members",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aliceCreated.token}`,
+        },
+        body: JSON.stringify({
+          name: "Bob",
+          role: "member",
+          expectedEmailHash: bobHash,
+          emailHint: "bo***@gmail.com",
+        }),
+      },
+      env,
+    );
+    expect(createBobRes.status).toBe(200);
+    const bobCreated = (await createBobRes.json()) as {
+      token: string;
+      member: { id: string };
+    };
+
+    const now = Date.now();
+    const hourMs = Math.floor(now / 3_600_000) * 3_600_000;
+    const weeklyResetIso = new Date(now + 4 * 24 * 3_600_000).toISOString();
+    // Bob reports reset_time +4 minutes apart (within ±10m tolerance -> same cycle!)
+    const weeklyResetSlightlyJitteredIso = new Date(
+      now + 4 * 24 * 3_600_000 + 4 * 60_000,
+    ).toISOString();
+
+    // 2. Alice syncs Gemini usage ($3.00 worth) + official quota (Gemini Weekly 75% remaining, 3p-5h untouched 1970 sentinel)
+    const aliceSync1 = await app.request(
+      "https://board.example.com/api/sync",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aliceCreated.token}`,
+        },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          syncMode: "full",
+          deviceId: "macbook-alice-01",
+          client: { kind: "cli", version: "0.1.0", platform: "macOS" },
+          account: {
+            emailHash: aliceCreated.member.expectedEmailHash,
+            source: "desktop-app-storage",
+            status: "verified",
+          },
+          syncedAt: now,
+          lookbackDays: 31,
+          subscriptionQuota: {
+            emailHash: aliceCreated.member.expectedEmailHash,
+            planTier: "ULTRA",
+            source: "agy-usage-cli",
+            observedAt: now - 60_000,
+            buckets: {
+              "gemini-weekly": {
+                remainingFraction: 0.75,
+                resetTime: weeklyResetIso,
+              },
+              "3p-5h": {
+                remainingFraction: 1.0,
+                resetTime: "1970-01-01T00:00:00Z",
+              },
+            },
+          },
+          buckets: [
+            {
+              hourMs,
+              source: "desktop",
+              model: "gemini-4-carbon",
+              // 1M input ($2.0) + 100k output ($1.0) = $3.00
+              inputTokens: 1_000_000,
+              outputTokens: 100_000,
+              cacheReadTokens: 0,
+              thinkingTokens: 10_000,
+              steps: 12,
+              estUsd: 3.0,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(aliceSync1.status).toBe(200);
+    const aliceSyncJson = (await aliceSync1.json()) as {
+      acceptedBuckets: number;
+      quotaUpdated: boolean;
+    };
+    expect(aliceSyncJson.acceptedBuckets).toBe(1);
+    expect(aliceSyncJson.quotaUpdated).toBe(true);
+
+    // 3. Monotonic grow-only bucket protection: if Alice cleans local DB and uploads smaller numbers for same bucket, historical max stays!
+    await app.request(
+      "https://board.example.com/api/sync",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aliceCreated.token}`,
+        },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          syncMode: "delta",
+          deviceId: "macbook-alice-01",
+          client: { kind: "cli", version: "0.1.0" },
+          account: {
+            emailHash: aliceCreated.member.expectedEmailHash,
+            source: "desktop-app-storage",
+            status: "verified",
+          },
+          syncedAt: now,
+          lookbackDays: 31,
+          buckets: [
+            {
+              hourMs,
+              source: "desktop",
+              model: "gemini-4-carbon",
+              inputTokens: 50_000, // much smaller!
+              outputTokens: 5_000,
+              cacheReadTokens: 0,
+              thinkingTokens: 0,
+              steps: 1,
+              estUsd: 0.15,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+
+    // 4. Bob syncs Gemini usage ($1.00 worth) + newer Gemini Weekly observation 60% remaining (same ±10m reset cycle -> drops to 60%, drop_pct = 40%!)
+    const bobSync = await app.request(
+      "https://board.example.com/api/sync",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bobCreated.token}`,
+        },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          syncMode: "full",
+          deviceId: "linux-bob-01",
+          client: { kind: "cli", version: "0.1.0", platform: "Linux" },
+          account: {
+            emailHash: bobHash,
+            source: "statusline",
+            status: "verified",
+          },
+          syncedAt: now,
+          lookbackDays: 31,
+          subscriptionQuota: {
+            emailHash: bobHash,
+            source: "agy-usage-cli",
+            observedAt: now,
+            buckets: {
+              "gemini-weekly": {
+                remainingFraction: 0.6,
+                resetTime: weeklyResetSlightlyJitteredIso,
+              },
+            },
+          },
+          buckets: [
+            {
+              hourMs,
+              source: "cli",
+              model: "gemini-4-carbon",
+              // 500k input ($1.00)
+              inputTokens: 500_000,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              thinkingTokens: 0,
+              steps: 5,
+              estUsd: 1.0,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(bobSync.status).toBe(200);
+
+    // 5. Bob switches to an unrelated non-family email hash -> server rejects buckets & quota (pausedByAccountMismatch = true)
+    const wrongHash = await sha256Hex("other-personal@gmail.com");
+    const mismatchRes = await app.request(
+      "https://board.example.com/api/sync",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bobCreated.token}`,
+        },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          syncMode: "delta",
+          deviceId: "linux-bob-01",
+          client: { kind: "cli", version: "0.1.0" },
+          account: {
+            emailHash: wrongHash,
+            source: "statusline",
+            status: "mismatch",
+          },
+          syncedAt: now,
+          lookbackDays: 31,
+          buckets: [
+            {
+              hourMs,
+              source: "cli",
+              model: "gemini-4-neon",
+              inputTokens: 9_000_000,
+              outputTokens: 1_000_000,
+              cacheReadTokens: 0,
+              thinkingTokens: 0,
+              steps: 99,
+              estUsd: 42.0,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    const mismatchJson = (await mismatchRes.json()) as {
+      pausedByAccountMismatch: boolean;
+      acceptedBuckets: number;
+    };
+    expect(mismatchJson.pausedByAccountMismatch).toBe(true);
+    expect(mismatchJson.acceptedBuckets).toBe(0);
+
+    // 6. Query /api/board and verify totals, monotonic retention, and proportional drop_pct attribution!
+    const boardRes = await app.request("https://board.example.com/api/board?period=today", {}, env);
+    expect(boardRes.status).toBe(200);
+    const board = (await boardRes.json()) as {
+      summary: { totalUsd: number; totalTokens: number; memberCount: number };
+      sharedQuota: {
+        configured: boolean;
+        planTier: string;
+        pools: Array<{
+          pool: string;
+          remainingPct: number | null;
+          dropPct: number | null;
+          resetAt: number | null;
+          memberShares: Array<{
+            memberName: string;
+            usageSharePct: number;
+            attributedDropPct: number;
+          }>;
+        }>;
+      };
+    };
+
+    // Alice $3.00 (preserved despite shrink attempt!) + Bob $1.00 (mismatch $42 ignored!) = $4.00
+    expect(board.summary.memberCount).toBe(2);
+    expect(board.summary.totalUsd).toBeCloseTo(4.0, 4);
+    expect(board.summary.totalTokens).toBe(1_600_000);
+
+    expect(board.sharedQuota.configured).toBe(true);
+    expect(board.sharedQuota.planTier).toBe("Google AI Ultra");
+
+    const gwPool = board.sharedQuota.pools.find((p) => p.pool === "gemini-weekly")!;
+    expect(gwPool.remainingPct).toBe(60);
+    expect(gwPool.dropPct).toBe(40);
+    // Alice has 75% of Gemini usage ($3/$4) -> 75% * 40% drop = 30% attributed drop!
+    // Bob has 25% of Gemini usage ($1/$4) -> 25% * 40% drop = 10% attributed drop!
+    const aliceShare = gwPool.memberShares.find((s) => s.memberName === "Alice")!;
+    const bobShare = gwPool.memberShares.find((s) => s.memberName === "Bob")!;
+    expect(aliceShare.usageSharePct).toBe(75);
+    expect(aliceShare.attributedDropPct).toBe(30);
+    expect(bobShare.usageSharePct).toBe(25);
+    expect(bobShare.attributedDropPct).toBe(10);
+
+    // 1970-01-01T00:00:00Z sentinel on 3p-5h must leave resetAt = null
+    const tp5Pool = board.sharedQuota.pools.find((p) => p.pool === "3p-5h")!;
+    expect(tp5Pool.remainingPct).toBe(100);
+    expect(tp5Pool.resetAt).toBeNull();
+
+    // 7. One-time passwordless login ticket (`agy-board open`) issues HttpOnly session cookie
+    const ticketRes = await app.request(
+      "https://board.example.com/api/auth/ticket",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aliceCreated.token}`,
+        },
+        body: JSON.stringify({ ttlSec: 120 }),
+      },
+      env,
+    );
+    expect(ticketRes.status).toBe(200);
+    const ticketData = (await ticketRes.json()) as { ticket: string; scope: string };
+    expect(ticketData.scope).toBe("admin");
+
+    const enterRes = await app.request(
+      `https://board.example.com/auth/enter?t=${encodeURIComponent(ticketData.ticket)}`,
+      {},
+      env,
+    );
+    expect(enterRes.status).toBe(302);
+    expect(enterRes.headers.get("set-cookie")).toContain("agy_board_session=");
+
+    // Ticket is strictly single-use
+    const replayRes = await app.request(
+      `https://board.example.com/auth/enter?t=${encodeURIComponent(ticketData.ticket)}`,
+      {},
+      env,
+    );
+    expect(replayRes.status).toBe(401);
+  });
+});

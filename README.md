@@ -1,0 +1,141 @@
+# agy-board — Antigravity 家庭组共享额度透明记账与对账看板
+
+`agy-board` 是一个**100% 符合 Google ToS、极致低开销**的 Google 家庭组（最多 6 人）Antigravity 共享额度记账与透明对账系统，采用 **零异步运行时 Rust 单二进制客户端 + Cloudflare Workers / D1 无服务后端 + 现代响应式 Web 看板** 架构。
+
+---
+
+## ✨ 核心特性与合规设计
+
+### 1. 100% 严守合规红线（零私有接口、零凭据触碰）
+- **绝不**读取操作系统钥匙串（`security` / `secret-tool` / `CredReadW`）。
+- **绝不**读取或解析任何 Google OAuth Token 文件，**绝不**硬编码 `GOCSPX-...` Client Secret。
+- **绝不**直连 `cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com`（`v1internal:*`）。
+- **双通道合规采集官方 5h / 周剩余额度**：
+  1. **主通道**：通过子进程调用官方 CLI `agy usage --json`（要求 `agy >= 1.5.22`），自动解析 `gemini-5h`、`gemini-weekly`、`3p-5h`、`3p-weekly` 四大额度池的 `remaining_fraction` 与 `reset_time`，自动忽略未激活窗口的 `"1970-01-01T00:00:00Z"` 哨兵值，并在遇到未登录或旧版 CLI 时给出优雅中文提示。
+  2. **被动补充通道**：无损串联 `~/.gemini/antigravity-cli/settings.json` 的 `statusLine`（完整保留并链式转发用户原有的 `statusLine` 命令），零子进程开销被动接收 CLI 状态栏传入的 `{ email, plan_tier, quota }`。
+
+### 2. 极简低开销 Rust 单二进制客户端（`agy-board`）
+- **轻量同步技术栈**：不引入 `tokio` / `reqwest` 异步运行时；采用 `ureq`（`rustls` 纯 Rust TLS，零系统 OpenSSL 依赖）+ `rusqlite`（`bundled`，`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` + `PRAGMA busy_timeout = 50;` 原生只读合并 `.db-wal`）。
+- **零拷贝 Protobuf Wire-Type 扫描器**：
+  - 扫描桌面端 `~/.gemini/antigravity/conversations/*.db` 与 CLI `~/.gemini/antigravity-cli/conversations/*.db`，通过 `(mtime_ns, db_size, wal_size)` 增量缓存跳过未变动会话库，并先查 `sqlite_master` 过滤 `conversation_summaries.db` 等索引库。
+  - 手写零拷贝 `&[u8]` Protobuf 扫描器，**绝不解码任何用户 Prompt、AI 回复或工作区路径**；同时支持 `gen_metadata` 与 `steps`（`step_type = 15 AND status IN (3, 5, 6, 7)`，包含 `status = 5` 上下文压缩后的历史计费步骤），优先从 Protobuf 动态提取模型名并以枚举表兜底，完整计入重试（retry）Token 消耗与参考 API 等值美金（`est_usd`）。
+- **隐私保护与切号防串账（Excluded Watermark Ledger）**：
+  - 明文邮箱绝不出本机，仅比对 `SHA-256(lowercase(email))`。
+  - 仅只读桌面端 `app_storage.json`（`agy.onboarding.lastLoginUsername`）、`state.vscdb`（`antigravityAuthStatus`）及 Hook/`statusLine` JSON 检测当前活跃账号哈希。
+  - **切非家庭组账号差额扣除账本**：同一自然小时内临时切换到个人/工作非家庭组账号产生的增量自动记入本地 `excluded` 偏移免计，切回家庭组账号后精准扣除，彻底杜绝串账。
+- **零阻塞 Hook 机制**：
+  - `PreInvocation`：**绝不扫库、绝不联网**，`<2ms` 内仅读取本地 `<1KB` 的 `hook-hint.json` 缓存，用于可选温和低余量提醒（绝不锁号阻断）及 `/family` 零 Token 快照展示。
+  - `Stop`：检查本地 60s 节流锁，到期时无窗口 `detached` 派生 `agy-board sync --bg` 并立即返回 `{}`，绝不卡顿对话回合。
+
+### 3. 精简纯净的 Cloudflare Workers + D1 + Web 看板
+- **砍掉商业拼车防作弊包袱**：无 `odometer`、无 `session_watermarks`、无 `solo-rate`、无 `integrity_events`、无远程锁号。
+- **单调只增历史保护**：`usage_buckets` 采用 `ON CONFLICT DO UPDATE SET col = MAX(usage_buckets.col, excluded.col)`，成员清理本地旧会话文件绝不冲掉历史统计。
+- **无主号依赖的共享池单调共识**：任何已验证家庭组成员上报的 `agy usage --json` 余量快照按 `reset_time`（±10 分钟容差）自动归入同一重置周期，取周期内单调最新余量，并结合周期掉点 `drop_pct` 与各成员同模型池消耗占比自动计算每人的分摊掉点。
+
+---
+
+## 📁 目录结构
+
+```text
+agy-board/
+├── Cargo.toml                  # Rust Workspace 与极致体积优化 Release Profile
+├── crates/
+│   ├── protocol/               # 共享协议模型、邀请码编解码、模型枚举与参考单价表、SHA-256 脱敏
+│   └── client/                 # 单二进制客户端 `agy-board`
+├── migrations/
+│   └── 0001_init.sql           # Cloudflare D1 数据库初始化迁移脚本
+├── worker/                     # TypeScript + Hono + Cloudflare D1 无服务后端与单元测试
+├── web/                        # Vite + TypeScript 模块化 Web 看板（亮/暗色主题）
+├── wrangler.jsonc              # Cloudflare Workers + D1 + Static Assets 部署配置
+└── .github/workflows/          # 多平台二进制自动构建与 GitHub Release 工作流
+```
+
+---
+
+## 🚀 部署指南（Cloudflare Workers + D1）
+
+### 1. 安装依赖与构建前端静态资源
+
+```bash
+npm install
+npm run build
+```
+
+### 2. 创建 Cloudflare D1 数据库并应用迁移
+
+```bash
+npx wrangler d1 create agy-board-db
+```
+
+将输出的 `database_id` 填入 `wrangler.jsonc` 的 `d1_databases[0].database_id`，随后执行迁移并配置管理员密钥：
+
+```bash
+# 应用远端 D1 表结构
+npx wrangler d1 migrations apply agy-board-db --remote
+
+# 设置管理员密钥（用于 Web 管理后台与 CLI 创建邀请码）
+npx wrangler secret put ADMIN_KEY
+
+# 一键部署 Worker API 与前端看板静态资源
+npm run deploy
+```
+
+> **提示**：若未配置 `ADMIN_KEY` Secret，首次打开全新部署的空看板时将自动进入「首次启动初始化」模式，可直接创建首位 `admin` 角色成员。
+
+---
+
+## 💻 客户端安装与常用命令
+
+### 从源码编译
+
+```bash
+cargo build --release
+# 编译产物位于 ./target/release/agy-board
+```
+
+### 核心 CLI 命令速查
+
+```bash
+# 1. 管理员创建家庭组成员并生成一键入组命令（明文邮箱仅在本地计算 SHA-256，绝不上传）
+agy-board invite "小林" --email "xiaolin@gmail.com" --role member \
+  --url "https://agy-board.example.workers.dev" --admin-key "<YOUR_ADMIN_KEY>"
+
+# 2. 家庭成员一键加入看板（自动校验身份、安装零阻塞 Hook 与 statusLine 串联并完成首次同步）
+agy-board join "agyboard://join?d=..."
+
+# 3. 查看本机 Token 扫描统计、官方 4 池剩余额度与家庭组实时排行
+agy-board status
+agy-board status --period 7d
+agy-board status --local
+
+# 4. 手动同步（支持全量重扫、强制刷新官方额度、本地脱敏载荷预览）
+agy-board sync
+agy-board sync --full --refresh-quota
+agy-board sync --dry-run
+
+# 5. 签发一次性免密登录链接并在默认浏览器打开家庭组 Web 看板
+agy-board open
+
+# 6. 管理 ~/.gemini/config/hooks.json 与 CLI statusLine 链式串联
+agy-board hook status
+agy-board hook on
+agy-board hook off
+```
+
+---
+
+## 🧪 本地开发与测试验证
+
+```bash
+# 运行 Rust 全工作区单元测试
+cargo test
+
+# 构建最小体积 Release 单二进制
+cargo build --release
+
+# 运行服务端与前端 TypeScript 类型检查
+npm run typecheck
+
+# 运行 Cloudflare Worker + D1 内存数据库全流程单元测试
+npm test
+```

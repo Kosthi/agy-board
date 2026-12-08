@@ -1,0 +1,27 @@
+{
+  // Cloudflare Workers + D1 + Static Assets 配置
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agy-board",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2025-02-14",
+  "assets": {
+    "directory": "./web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/auth/*"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "agy-board-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "BOARD_TITLE": "Antigravity 家庭组共享看板"
+  }
+}

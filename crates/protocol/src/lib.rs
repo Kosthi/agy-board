@@ -1,0 +1,73 @@
+pub mod invite;
+pub mod models;
+pub mod types;
+
+pub use invite::*;
+pub use models::*;
+pub use types::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_hash_and_mask_never_leak_plaintext() {
+        let h = hash_email_sha256("  Alice.Family@Gmail.com ").unwrap();
+        assert_eq!(h.len(), 64);
+        assert_eq!(h, hash_email_sha256("alice.family@gmail.com").unwrap());
+        assert_eq!(
+            mask_email_hint("Alice.Family@Gmail.com").as_deref(),
+            Some("al***@gmail.com")
+        );
+        assert_eq!(mask_email_hint("a@b.co").as_deref(), Some("***@b.co"));
+        assert!(normalize_email("not-an-email").is_none());
+    }
+
+    #[test]
+    fn invite_uri_roundtrip_and_compat() {
+        let expected_hash = hash_email_sha256("member@gmail.com");
+        let payload = InvitePayload {
+            url: "https://agy-board.example.workers.dev/".to_string(),
+            token: "agm_test_token_123456".to_string(),
+            member_name: "小林".to_string(),
+            board_title: "家庭共享组".to_string(),
+            expected_email_hash: expected_hash.clone(),
+        };
+        let uri = encode_invite_uri(&payload).unwrap();
+        assert!(uri.starts_with("agyboard://join?d="));
+        let decoded = decode_invite_input(&uri).unwrap();
+        assert_eq!(decoded.url, "https://agy-board.example.workers.dev");
+        assert_eq!(decoded.token, "agm_test_token_123456");
+        assert_eq!(decoded.member_name, "小林");
+        assert_eq!(decoded.board_title, "家庭共享组");
+        assert_eq!(decoded.expected_email_hash, expected_hash);
+
+        // Compatible with agyfam:// scheme
+        let compat_uri = uri.replacen("agyboard://", "agyfam://", 1);
+        assert_eq!(decode_invite_input(&compat_uri).unwrap(), decoded);
+
+        // Reject SSRF metadata host
+        assert!(normalize_base_url("http://169.254.169.254/latest").is_err());
+        assert!(normalize_base_url("http://metadata.google.internal").is_err());
+    }
+
+    #[test]
+    fn model_normalization_and_pricing() {
+        assert_eq!(
+            normalize_raw_model_name("Gemini 4 Carbon (Medium)"),
+            "gemini-4-carbon-medium"
+        );
+        assert_eq!(rate_model("Gemini 4 Carbon (Medium)"), "gemini-4-carbon");
+        assert_eq!(
+            normalize_raw_model_name("Claude 4.6 Sonnet"),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(classify_model_family("gemini-4-neon"), "gemini");
+        assert_eq!(classify_model_family("claude-opus-5-5"), "thirdParty");
+        assert_eq!(classify_model_family("gpt-oss-120b"), "thirdParty");
+
+        // 1M input ($2.0) + 500k output ($5.0) + 1M cache_read ($0.1) = $7.1
+        let usd = estimate_usage_usd("gemini-4-carbon-high", 1_000_000, 500_000, 1_000_000, 0);
+        assert!((usd - 7.1).abs() < 1e-6);
+    }
+}

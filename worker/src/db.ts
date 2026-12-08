@@ -1,0 +1,194 @@
+export interface Env {
+  DB: D1Database;
+  ASSETS?: Fetcher;
+  ADMIN_KEY?: string;
+  BOARD_TITLE?: string;
+}
+
+export interface MemberRow {
+  id: string;
+  name: string;
+  role: string;
+  color: string;
+  token_hash: string;
+  expected_email_hash: string | null;
+  email_hint: string | null;
+  active: number;
+  created_at: number;
+  last_seen_at: number | null;
+  last_client_version: string | null;
+  last_account_status: string | null;
+}
+
+export interface UsageBucketRow {
+  member_id: string;
+  device_id: string;
+  bucket_hour_ms: number;
+  source: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  thinking_tokens: number;
+  steps: number;
+  est_usd: number;
+  updated_at: number;
+}
+
+export interface MemberQuotaSnapshotRow {
+  member_id: string;
+  plan_tier: string | null;
+  account_label: string | null;
+  source: string | null;
+  gemini_5h_pct: number | null;
+  gemini_5h_reset_at: number | null;
+  gemini_weekly_pct: number | null;
+  gemini_weekly_reset_at: number | null;
+  third_party_5h_pct: number | null;
+  third_party_5h_reset_at: number | null;
+  third_party_weekly_pct: number | null;
+  third_party_weekly_reset_at: number | null;
+  observed_at: number;
+  updated_at: number;
+}
+
+export interface QuotaPoolCycleRow {
+  pool: string;
+  reset_at: number | null;
+  start_pct: number;
+  remaining_pct: number;
+  previous_pct: number | null;
+  started_at: number;
+  observed_at: number;
+}
+
+const BOOTSTRAPPED = new WeakSet<D1Database>();
+
+export const INIT_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS members (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    color TEXT NOT NULL DEFAULT '#3b82f6',
+    token_hash TEXT NOT NULL UNIQUE,
+    expected_email_hash TEXT,
+    email_hint TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    last_client_version TEXT,
+    last_account_status TEXT DEFAULT 'unknown'
+  )`,
+  `CREATE TABLE IF NOT EXISTS member_devices (
+    member_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    platform TEXT,
+    client_version TEXT,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, device_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_member_devices_member
+    ON member_devices (member_id, last_seen_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS usage_buckets (
+    member_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    bucket_hour_ms INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+    steps INTEGER NOT NULL DEFAULT 0,
+    est_usd REAL NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, device_id, bucket_hour_ms, source, model)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_buckets_hour ON usage_buckets (bucket_hour_ms)`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_buckets_member_hour ON usage_buckets (member_id, bucket_hour_ms)`,
+  `CREATE TABLE IF NOT EXISTS member_quota_snapshots (
+    member_id TEXT PRIMARY KEY,
+    plan_tier TEXT,
+    account_label TEXT,
+    source TEXT,
+    gemini_5h_pct REAL,
+    gemini_5h_reset_at INTEGER,
+    gemini_weekly_pct REAL,
+    gemini_weekly_reset_at INTEGER,
+    third_party_5h_pct REAL,
+    third_party_5h_reset_at INTEGER,
+    third_party_weekly_pct REAL,
+    third_party_weekly_reset_at INTEGER,
+    observed_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS quota_pool_cycles (
+    pool TEXT PRIMARY KEY,
+    reset_at INTEGER,
+    start_pct REAL NOT NULL,
+    remaining_pct REAL NOT NULL,
+    previous_pct REAL,
+    started_at INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS web_tickets (
+    ticket_hash TEXT PRIMARY KEY,
+    member_id TEXT,
+    scope TEXT NOT NULL DEFAULT 'member',
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_web_tickets_expires ON web_tickets (expires_at)`,
+  `CREATE TABLE IF NOT EXISTS web_sessions (
+    session_hash TEXT PRIMARY KEY,
+    member_id TEXT,
+    scope TEXT NOT NULL DEFAULT 'member',
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions (expires_at)`,
+];
+
+export async function ensureSchema(db: D1Database): Promise<void> {
+  if (BOOTSTRAPPED.has(db)) return;
+  await db.batch(INIT_STATEMENTS.map((sql) => db.prepare(sql)));
+  BOOTSTRAPPED.add(db);
+}
+
+export async function getBoardTitle(db: D1Database, env: Env): Promise<string> {
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = 'boardTitle'")
+    .first<{ value: string }>();
+  return row?.value?.trim() || env.BOARD_TITLE?.trim() || "Antigravity 家庭组共享看板";
+}
+
+export async function setSetting(
+  db: D1Database,
+  key: string,
+  value: string,
+  now: number,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .bind(key, value, now)
+    .run();
+}
+
+export const MEMBER_PALETTE = [
+  "#3b82f6",
+  "#10b981",
+  "#f59e0b",
+  "#8b5cf6",
+  "#ec4899",
+  "#06b6d4",
+];
