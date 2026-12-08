@@ -1011,9 +1011,13 @@ export function renderApp(state: UiState): string {
                         </div>
                       </td>
                       <td>
-                        <div class="meter-box">
+                        <div class="meter-box" title="${zh ? `个人限额进度 ${m.personalQuotaUsedPct.toFixed(1)}%（占总周池 ${m.weeklyPoolDropSharePct.toFixed(1)}% / 限额 ${Number(m.allocatedPct.toFixed(1))}%）` : `Personal quota progress ${m.personalQuotaUsedPct.toFixed(1)}% (${m.weeklyPoolDropSharePct.toFixed(1)}% / ${Number(m.allocatedPct.toFixed(1))}%)`}">
                           <div class="meter-top">
-                            <span class="mono" style="font-weight:600">${zh ? "估算" : "Used"} ${m.personalQuotaUsedPct.toFixed(1)}%</span>
+                            <span class="mono" style="font-weight:600">${
+                              sq.configured
+                                ? `${zh ? "估算" : "Est."} ${m.weeklyPoolDropSharePct.toFixed(1)}%`
+                                : `${zh ? "占比" : "Share"} ${m.sharePct.toFixed(1)}%`
+                            }</span>
                             ${
                               board.viewer.scope === "admin"
                                 ? `<button type="button" data-action="jump-edit-member" data-id="${escapeHtml(m.id)}" title="${zh ? "点击调整该成员配额比例" : "Click to edit member quota"}" style="background:none;border:0;padding:0;color:var(--muted);font-size:11px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:2px">${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}%${m.isCustomQuota ? (zh ? " (指定)" : " (pin)") : ""} ✎</button>`
@@ -1023,6 +1027,11 @@ export function renderApp(state: UiState): string {
                           <div class="meter-track">
                             <div class="meter-fill ${meterTone}" style="width:${progressRatio.toFixed(1)}%"></div>
                           </div>
+                          ${
+                            sq.configured && m.personalQuotaUsedPct > 0
+                              ? `<div style="font-size:10.5px;color:var(--muted);margin-top:3px" class="mono">${zh ? `已用个人份额 ${m.personalQuotaUsedPct.toFixed(1)}%` : `${m.personalQuotaUsedPct.toFixed(1)}% of personal cap`}</div>`
+                              : ""
+                          }
                         </div>
                       </td>
                       <td class="r">
