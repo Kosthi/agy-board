@@ -167,6 +167,7 @@ export interface ModelBreakdownItem {
 export interface BoardPayload {
   ok: boolean;
   boardTitle: string;
+  trackingStartAt: number | null;
   serverVersion: string;
   period: BoardPeriod;
   sourceFilter: SourceFilter;

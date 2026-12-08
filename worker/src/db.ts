@@ -211,6 +211,19 @@ export async function getBoardTitle(db: D1Database, env: Env): Promise<string> {
   return row?.value?.trim() || env.BOARD_TITLE?.trim() || "Antigravity 家庭组共享看板";
 }
 
+export async function getTrackingStartAt(db: D1Database): Promise<number | null> {
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = 'trackingStartAt'")
+    .first<{ value: string }>();
+  if (!row?.value) return null;
+  const parsed = Number(row.value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+}
+
+export async function deleteSetting(db: D1Database, key: string): Promise<void> {
+  await db.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
+}
+
 export async function setSetting(
   db: D1Database,
   key: string,

@@ -677,4 +677,155 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     );
     expect(lockedRes.status).toBe(429);
   });
+
+  it("enforces trackingStartAt cutoff on sync/board, purges pre-cutoff buckets, and formats trends in viewer timezone", async () => {
+    const env: Env = {
+      DB: createMemoryD1(),
+      ADMIN_KEY: "secret_admin_key_cutoff",
+      BOARD_TITLE: "测试起算时间",
+    };
+
+    const createRes = await app.request(
+      "https://board.example.com/api/admin/members",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Key": "secret_admin_key_cutoff",
+        },
+        body: JSON.stringify({ name: "Owner", role: "admin" }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(200);
+    const { token } = (await createRes.json()) as { token: string };
+
+    const hourMs = 3_600_000;
+    const curHour = Math.floor(Date.now() / hourMs) * hourMs;
+    const oldHour = curHour - 5 * hourMs;
+    const preCutoffHour = curHour - 2 * hourMs;
+    const cutoffMs = curHour - hourMs - 14 * 60_000; // e.g., 1h14m ago -> excludes curHour-2h, keeps curHour-1h and curHour
+    const validHour = curHour - hourMs;
+
+    // 1. Before setting trackingStartAt, both old and recent buckets are accepted
+    const sync1 = await app.request(
+      "https://board.example.com/api/sync",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          deviceId: "dev_linux_001",
+          buckets: [
+            {
+              hourMs: oldHour,
+              source: "cli",
+              model: "gemini-4-carbon",
+              inputTokens: 500_000,
+              outputTokens: 10_000,
+              cacheReadTokens: 0,
+              steps: 3,
+            },
+            {
+              hourMs: validHour,
+              source: "cli",
+              model: "gemini-4-carbon",
+              inputTokens: 100_000,
+              outputTokens: 5_000,
+              cacheReadTokens: 0,
+              steps: 2,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(sync1.status).toBe(200);
+    const sync1Json = (await sync1.json()) as { acceptedBuckets: number };
+    expect(sync1Json.acceptedBuckets).toBe(2);
+
+    // 2. Admin sets trackingStartAt and purges pre-cutoff buckets
+    const settingsRes = await app.request(
+      "https://board.example.com/api/admin/settings",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Key": "secret_admin_key_cutoff",
+        },
+        body: JSON.stringify({
+          trackingStartAt: cutoffMs,
+          purgeBeforeTrackingStart: true,
+        }),
+      },
+      env,
+    );
+    expect(settingsRes.status).toBe(200);
+    const settingsJson = (await settingsRes.json()) as {
+      ok: boolean;
+      trackingStartAt: number | null;
+      purgedBuckets: number;
+    };
+    expect(settingsJson.trackingStartAt).toBe(cutoffMs);
+    expect(settingsJson.purgedBuckets).toBe(1);
+
+    // 3. Subsequent full sync with pre-cutoff buckets ignores preCutoffHour and accepts curHour
+    const sync2 = await app.request(
+      "https://board.example.com/api/sync",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          deviceId: "dev_linux_001",
+          buckets: [
+            {
+              hourMs: preCutoffHour,
+              source: "cli",
+              model: "gemini-4-neon",
+              inputTokens: 999_000,
+              outputTokens: 10_000,
+              cacheReadTokens: 0,
+              steps: 5,
+            },
+            {
+              hourMs: curHour,
+              source: "cli",
+              model: "gemini-4-neon",
+              inputTokens: 20_000,
+              outputTokens: 1_000,
+              cacheReadTokens: 0,
+              steps: 1,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(sync2.status).toBe(200);
+    const sync2Json = (await sync2.json()) as { acceptedBuckets: number };
+    expect(sync2Json.acceptedBuckets).toBe(1);
+
+    // 4. Board summary includes only validHour + curHour (105k + 21k = 126k), and respects tz param
+    const boardRes = await app.request(
+      "https://board.example.com/api/board?period=30d&tz=480",
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(boardRes.status).toBe(200);
+    const boardJson = (await boardRes.json()) as {
+      trackingStartAt: number | null;
+      summary: { totalTokens: number };
+      trends: { hourly: Array<{ bucketMs: number; label: string }> };
+    };
+    expect(boardJson.trackingStartAt).toBe(cutoffMs);
+    expect(boardJson.summary.totalTokens).toBe(126_000);
+    const lastPt = boardJson.trends.hourly[boardJson.trends.hourly.length - 1]!;
+    const expectedPstHour = `${String(new Date(lastPt.bucketMs - 8 * hourMs).getUTCHours()).padStart(2, "0")}:00`;
+    expect(lastPt.label).toBe(expectedPstHour);
+  });
 });

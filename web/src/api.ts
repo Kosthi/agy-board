@@ -89,7 +89,11 @@ export async function fetchBoard(
   period: BoardPeriod,
   source: SourceFilter = "all",
 ): Promise<BoardPayload> {
-  const qs = new URLSearchParams({ period, source });
+  const qs = new URLSearchParams({
+    period,
+    source,
+    tz: String(new Date().getTimezoneOffset()),
+  });
   const res = await fetch(`/api/board?${qs.toString()}`, {
     credentials: "same-origin",
   });
@@ -191,12 +195,21 @@ export async function deleteWebUser(userId: string): Promise<void> {
   await parseJsonOrThrow<{ ok: boolean }>(res);
 }
 
-export async function updateBoardTitle(boardTitle: string): Promise<void> {
+export async function updateBoardSettings(input: {
+  boardTitle?: string;
+  trackingStartAt?: number | null;
+  purgeBeforeTrackingStart?: boolean;
+}): Promise<{
+  ok: boolean;
+  boardTitle: string;
+  trackingStartAt: number | null;
+  purgedBuckets: number;
+}> {
   const res = await fetch("/api/admin/settings", {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ boardTitle }),
+    body: JSON.stringify(input),
   });
-  await parseJsonOrThrow<{ ok: boolean }>(res);
+  return parseJsonOrThrow(res);
 }

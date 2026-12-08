@@ -1,6 +1,7 @@
 import type { AuthContext } from "./auth.js";
 import {
   getBoardTitle,
+  getTrackingStartAt,
   type Env,
   type MemberQuotaSnapshotRow,
   type MemberRow,
@@ -116,6 +117,7 @@ export interface BoardMemberSummary {
 export interface BoardPayload {
   ok: true;
   boardTitle: string;
+  trackingStartAt: number | null;
   serverVersion: string;
   period: BoardPeriod;
   sourceFilter: SourceFilter;
@@ -164,6 +166,14 @@ export function normalizeSourceFilter(raw: string | undefined): SourceFilter {
   return "all";
 }
 
+/** Normalizes JS `Date.prototype.getTimezoneOffset()` (minutes west of UTC, e.g. 480 for UTC-8, -480 for UTC+8). */
+export function normalizeTzOffsetMinutes(raw: string | undefined): number {
+  if (raw === undefined || raw === "") return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-840, Math.min(840, Math.round(n)));
+}
+
 function periodStartMs(period: BoardPeriod, now: number): number {
   const hourNow = Math.floor(now / HOUR_MS) * HOUR_MS;
   switch (period) {
@@ -187,14 +197,18 @@ function bucketUsd(row: UsageBucketRow): number {
   );
 }
 
-function formatUtcShortHour(ms: number): string {
-  const d = new Date(ms);
+function formatShiftedShortHour(ms: number, tzShiftMs: number): string {
+  const d = new Date(ms + tzShiftMs);
   return `${String(d.getUTCHours()).padStart(2, "0")}:00`;
 }
 
-function formatUtcShortDay(ms: number): string {
-  const d = new Date(ms);
+function formatShiftedShortDay(ms: number, tzShiftMs: number): string {
+  const d = new Date(ms + tzShiftMs);
   return `${String(d.getUTCMonth() + 1).padStart(2, "0")}/${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+function localDayStartMs(ms: number, tzShiftMs: number): number {
+  return Math.floor((ms + tzShiftMs) / DAY_MS) * DAY_MS - tzShiftMs;
 }
 
 function fmtRateNum(n: number): string {
@@ -206,15 +220,23 @@ export async function buildBoardPayload(params: {
   env: Env;
   period: BoardPeriod;
   sourceFilter?: SourceFilter;
+  tzOffsetMinutes?: number;
   auth: AuthContext;
   now?: number;
 }): Promise<BoardPayload> {
   const { db, env, period, auth } = params;
   const sourceFilter = params.sourceFilter ?? "all";
+  const tzOffsetMinutes = params.tzOffsetMinutes ?? 0;
+  const tzShiftMs = -tzOffsetMinutes * 60_000;
   const now = params.now ?? Date.now();
-  const boardTitle = await getBoardTitle(db, env);
+  const [boardTitle, trackingStartAt] = await Promise.all([
+    getBoardTitle(db, env),
+    getTrackingStartAt(db),
+  ]);
 
-  const lookbackStart = Math.floor((now - 31 * DAY_MS) / HOUR_MS) * HOUR_MS;
+  const rawLookbackStart = Math.floor((now - 31 * DAY_MS) / HOUR_MS) * HOUR_MS;
+  const lookbackStart =
+    trackingStartAt !== null ? Math.max(rawLookbackStart, trackingStartAt) : rawLookbackStart;
 
   const [membersRes, bucketsRes, snapsRes, cyclesRes, devicesRes] = await Promise.all([
     db
@@ -256,8 +278,9 @@ export async function buildBoardPayload(params: {
         );
 
   const activeMemberIds = new Set(members.map((m) => m.id));
-  const startMs = periodStartMs(period, now);
-  const curDay = Math.floor(now / DAY_MS) * DAY_MS;
+  const rawStartMs = periodStartMs(period, now);
+  const startMs = trackingStartAt !== null ? Math.max(rawStartMs, trackingStartAt) : rawStartMs;
+  const curDay = localDayStartMs(now, tzShiftMs);
 
   const devicesByMember = new Map<string, MemberDeviceSummary[]>();
   for (const d of deviceRows) {
@@ -317,7 +340,7 @@ export async function buildBoardPayload(params: {
     const tok = inp + out + cr;
 
     // Populate 7-day member mini-chart data regardless of whether `today` is selected
-    const bDay = Math.floor(b.bucket_hour_ms / DAY_MS) * DAY_MS;
+    const bDay = localDayStartMs(b.bucket_hour_ms, tzShiftMs);
     if (bDay >= min7dDay && bDay <= curDay + DAY_MS) {
       let dMap = member7dMap.get(b.member_id);
       if (!dMap) {
@@ -469,7 +492,7 @@ export async function buildBoardPayload(params: {
       const d = dMap?.get(dayMs);
       daily7d.push({
         dayMs,
-        label: formatUtcShortDay(dayMs),
+        label: formatShiftedShortDay(dayMs, tzShiftMs),
         tokens: d?.tokens ?? 0,
         estUsd: round4(d?.usd ?? 0),
         steps: d?.steps ?? 0,
@@ -532,7 +555,7 @@ export async function buildBoardPayload(params: {
     }))
     .sort((a, b) => b.estUsd - a.estUsd || b.tokens - a.tokens);
 
-  const trends = buildTrendSeries(filteredBuckets, activeMemberIds, now);
+  const trends = buildTrendSeries(filteredBuckets, activeMemberIds, now, tzShiftMs);
 
   const totalPrompt = periodInputTokens + periodCacheReadTokens;
   const cacheHitPct = totalPrompt > 0 ? round1((periodCacheReadTokens / totalPrompt) * 100) : 0;
@@ -548,6 +571,7 @@ export async function buildBoardPayload(params: {
   return {
     ok: true,
     boardTitle,
+    trackingStartAt,
     serverVersion: "0.1.1",
     period,
     sourceFilter,
@@ -587,9 +611,10 @@ function buildTrendSeries(
   buckets: readonly UsageBucketRow[],
   activeMemberIds: ReadonlySet<string>,
   now: number,
+  tzShiftMs: number,
 ): { hourly: TrendPoint[]; daily: TrendPoint[]; weekly: TrendPoint[] } {
   const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
-  const curDay = Math.floor(now / DAY_MS) * DAY_MS;
+  const curDay = localDayStartMs(now, tzShiftMs);
 
   interface MutablePoint extends Omit<TrendPoint, "byMember"> {
     memberMap: Map<string, { tokens: number; estUsd: number }>;
@@ -608,13 +633,13 @@ function buildTrendSeries(
   const hourlyMap = new Map<number, MutablePoint>();
   for (let i = 23; i >= 0; i--) {
     const h = curHour - i * HOUR_MS;
-    hourlyMap.set(h, makePoint(h, formatUtcShortHour(h)));
+    hourlyMap.set(h, makePoint(h, formatShiftedShortHour(h, tzShiftMs)));
   }
 
   const dailyMap = new Map<number, MutablePoint>();
   for (let i = 13; i >= 0; i--) {
     const d = curDay - i * DAY_MS;
-    dailyMap.set(d, makePoint(d, formatUtcShortDay(d)));
+    dailyMap.set(d, makePoint(d, formatShiftedShortDay(d, tzShiftMs)));
   }
 
   const weekMs = 7 * DAY_MS;
@@ -623,7 +648,7 @@ function buildTrendSeries(
   for (let i = 3; i >= 0; i--) {
     const w = curDay - (i * 7 + 6) * DAY_MS;
     weeklyStarts.push(w);
-    weeklyMap.set(w, makePoint(w, `${formatUtcShortDay(w)}~`));
+    weeklyMap.set(w, makePoint(w, `${formatShiftedShortDay(w, tzShiftMs)}~`));
   }
 
   const addBucket = (pt: MutablePoint, memberId: string, tok: number, usd: number, fam: ModelFamily) => {
@@ -650,7 +675,7 @@ function buildTrendSeries(
     const hPoint = hourlyMap.get(b.bucket_hour_ms);
     if (hPoint) addBucket(hPoint, b.member_id, tok, usd, fam);
 
-    const dayKey = Math.floor(b.bucket_hour_ms / DAY_MS) * DAY_MS;
+    const dayKey = localDayStartMs(b.bucket_hour_ms, tzShiftMs);
     const dPoint = dailyMap.get(dayKey);
     if (dPoint) addBucket(dPoint, b.member_id, tok, usd, fam);
 

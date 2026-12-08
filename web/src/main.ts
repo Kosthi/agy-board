@@ -10,7 +10,7 @@ import {
   removeMember,
   rotateMemberToken,
   setupInitialAdmin,
-  updateBoardTitle,
+  updateBoardSettings,
   updateMember,
   upsertWebUser,
 } from "./api";
@@ -642,10 +642,29 @@ root.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const fd = new FormData(form);
     const title = String(fd.get("boardTitle") || "").trim();
+    const rawTracking = String(fd.get("trackingStartLocal") || "").trim();
+    const purgeBeforeTrackingStart = fd.get("purgeBeforeTrackingStart") === "1";
     if (!title) return;
+    let trackingStartAt: number | null = null;
+    if (rawTracking) {
+      const parsed = new Date(rawTracking).getTime();
+      if (!Number.isFinite(parsed)) {
+        showToast("❌ 无效的起算时间格式");
+        return;
+      }
+      trackingStartAt = parsed;
+    }
     try {
-      await updateBoardTitle(title);
-      showToast("✅ 已更新看板标题");
+      const res = await updateBoardSettings({
+        boardTitle: title,
+        trackingStartAt,
+        purgeBeforeTrackingStart,
+      });
+      showToast(
+        res.purgedBuckets > 0
+          ? `✅ 设置已保存，已清理 ${res.purgedBuckets} 个旧历史小时桶`
+          : "✅ 看板设置已保存",
+      );
       await refreshAll();
     } catch (err) {
       showToast(`❌ ${err instanceof Error ? err.message : String(err)}`);

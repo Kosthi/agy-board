@@ -602,12 +602,33 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
     `;
   } else if (activeTab === "settings" && isAdmin) {
     paneTitle = zh ? "看板通用设置" : "Board Settings";
+    const trackingLocalVal = (() => {
+      if (!board.trackingStartAt) return "";
+      const d = new Date(board.trackingStartAt);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    })();
     paneBody = `
-      <form id="title-form" class="auth-stack" style="margin-top:0">
+      <form id="title-form" class="auth-stack" style="margin-top:0;max-width:460px">
         <div class="field">
           <label>${zh ? "家庭组看板标题" : "Board Title"}</label>
           <input type="text" name="boardTitle" required maxlength="60" value="${escapeHtml(board.boardTitle)}" />
         </div>
+        <div class="field">
+          <label>${zh ? "家庭组统计起算时间（本地时间，可选）" : "Tracking Start Time (Local, Optional)"}</label>
+          <input type="datetime-local" name="trackingStartLocal" value="${escapeHtml(trackingLocalVal)}" />
+          <div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.45">
+            ${
+              zh
+                ? "起始整点早于该时间的历史会话桶将自动拒收与隐藏，防止新设备或旧家庭组 31 天历史记录混入。留空则不限制。"
+                : "Hourly buckets starting before this time are rejected and hidden, preventing pre-group 31d history from polluting stats. Leave empty for no cutoff."
+            }
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--body);cursor:pointer">
+          <input type="checkbox" name="purgeBeforeTrackingStart" value="1" />
+          <span>${zh ? "同时从数据库永久清理早于该起算时间的已上传历史记录" : "Also permanently purge already-uploaded buckets before this time"}</span>
+        </label>
         <button type="submit" class="btn btn-primary" style="align-self:flex-start;height:34px">${zh ? "保存设置" : "Save Settings"}</button>
       </form>
     `;

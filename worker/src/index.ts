@@ -25,8 +25,10 @@ import {
   verifyPasswordPbkdf2,
 } from "./crypto.js";
 import {
+  deleteSetting,
   ensureSchema,
   getBoardTitle,
+  getTrackingStartAt,
   MEMBER_PALETTE,
   setSetting,
   type Env,
@@ -40,7 +42,12 @@ import {
   parseIncomingSubscriptionQuota,
   upsertMemberQuotaAndCycles,
 } from "./quota.js";
-import { buildBoardPayload, normalizePeriod, normalizeSourceFilter } from "./stats.js";
+import {
+  buildBoardPayload,
+  normalizePeriod,
+  normalizeSourceFilter,
+  normalizeTzOffsetMinutes,
+} from "./stats.js";
 
 export const app = new Hono<{ Bindings: Env }>();
 
@@ -150,6 +157,11 @@ app.post("/api/auth/setup", async (c) => {
 
   if (typeof body.boardTitle === "string" && body.boardTitle.trim()) {
     await setSetting(c.env.DB, "boardTitle", body.boardTitle.trim().slice(0, 60), now);
+  }
+  const existingTrackingStart = await getTrackingStartAt(c.env.DB);
+  if (existingTrackingStart === null) {
+    const defaultTrackingStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+    await setSetting(c.env.DB, "trackingStartAt", String(defaultTrackingStart), now);
   }
   const boardTitle = await getBoardTitle(c.env.DB, c.env);
 
@@ -424,11 +436,13 @@ app.get("/api/board", async (c) => {
   }
   const period = normalizePeriod(c.req.query("period"));
   const sourceFilter = normalizeSourceFilter(c.req.query("source"));
+  const tzOffsetMinutes = normalizeTzOffsetMinutes(c.req.query("tz"));
   const payload = await buildBoardPayload({
     db: c.env.DB,
     env: c.env,
     period,
     sourceFilter,
+    tzOffsetMinutes,
     auth,
     now,
   });
@@ -518,7 +532,8 @@ app.post("/api/sync", async (c) => {
   ];
 
   let acceptedBuckets = 0;
-  const minAllowedHourMs = now - 40 * 24 * HOUR_MS;
+  const trackingStartAt = await getTrackingStartAt(c.env.DB);
+  const minAllowedHourMs = Math.max(now - 40 * 24 * HOUR_MS, trackingStartAt ?? 0);
   const maxAllowedHourMs = now + 24 * HOUR_MS;
 
   if (!pausedByAccountMismatch) {
@@ -1030,8 +1045,43 @@ app.post("/api/admin/settings", async (c) => {
   if (typeof body.boardTitle === "string" && body.boardTitle.trim()) {
     await setSetting(c.env.DB, "boardTitle", body.boardTitle.trim().slice(0, 60), now);
   }
+
+  if ("trackingStartAt" in body) {
+    const raw = body.trackingStartAt;
+    if (raw === null || raw === "" || raw === 0 || raw === "0") {
+      await deleteSetting(c.env.DB, "trackingStartAt");
+    } else {
+      const parsedMs =
+        typeof raw === "number"
+          ? raw
+          : typeof raw === "string" && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Date.parse(String(raw));
+      if (!Number.isFinite(parsedMs) || parsedMs < 946_684_800_000 || parsedMs > now + 365 * 24 * HOUR_MS) {
+        return c.json({ ok: false, error: "无效的起算时间格式" }, 400);
+      }
+      await setSetting(c.env.DB, "trackingStartAt", String(Math.round(parsedMs)), now);
+    }
+  }
+
+  const trackingStartAt = await getTrackingStartAt(c.env.DB);
+  let purgedBuckets = 0;
+  if (body.purgeBeforeTrackingStart === true && trackingStartAt !== null) {
+    const countRow = await c.env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM usage_buckets WHERE bucket_hour_ms < ?",
+    )
+      .bind(trackingStartAt)
+      .first<{ cnt: number }>();
+    purgedBuckets = Number(countRow?.cnt) || 0;
+    if (purgedBuckets > 0) {
+      await c.env.DB.prepare("DELETE FROM usage_buckets WHERE bucket_hour_ms < ?")
+        .bind(trackingStartAt)
+        .run();
+    }
+  }
+
   const boardTitle = await getBoardTitle(c.env.DB, c.env);
-  return c.json({ ok: true, boardTitle });
+  return c.json({ ok: true, boardTitle, trackingStartAt, purgedBuckets });
 });
 
 app.all("*", async (c) => {
