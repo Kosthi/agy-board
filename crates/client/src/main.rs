@@ -95,9 +95,15 @@ fn cmd_join(
         let _ = fs::remove_file(account_ledger_path(home));
     }
 
-    let (prev_extra_scan, prev_extra_gemini) = prev_cfg
+    let (prev_extra_scan, prev_extra_gemini, prev_agy_bin) = prev_cfg
         .as_ref()
-        .map(|p| (p.extra_scan_dirs.clone(), p.extra_gemini_dirs.clone()))
+        .map(|p| {
+            (
+                p.extra_scan_dirs.clone(),
+                p.extra_gemini_dirs.clone(),
+                p.agy_bin.clone(),
+            )
+        })
         .unwrap_or_default();
 
     let cfg = ClientConfig {
@@ -119,6 +125,7 @@ fn cmd_join(
         sync_interval_seconds: Some(60),
         extra_scan_dirs: prev_extra_scan,
         extra_gemini_dirs: prev_extra_gemini,
+        agy_bin: prev_agy_bin,
     };
     write_json_atomic(&client_config_path(home), &cfg)?;
 
@@ -1091,5 +1098,57 @@ mod tests {
         let rep_off = uninstall_hooks(home).unwrap();
         assert!(!rep_off.hook_installed);
         assert_eq!(rep_off.secondary_hooks_installed, 0);
+    }
+
+    #[test]
+    fn locates_t3_managed_and_client_config_agy_binary() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+
+        let plat = if cfg!(target_os = "windows") {
+            "win32"
+        } else if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else if cfg!(target_arch = "x86_64") {
+            "x64"
+        } else {
+            std::env::consts::ARCH
+        };
+
+        let managed = home
+            .join(".t3")
+            .join("tools")
+            .join("antigravity-acp")
+            .join(format!("{plat}-{arch}"));
+        let rel_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ver_dir = managed.join("versions").join(rel_id);
+        fs::create_dir_all(&ver_dir).unwrap();
+        let bin_name = if cfg!(windows) { "agy.exe" } else { "antigravity" };
+        let managed_bin = ver_dir.join(bin_name);
+        fs::write(&managed_bin, "stub").unwrap();
+        fs::write(
+            managed.join("active.json"),
+            format!(r#"{{"releaseId":"{rel_id}"}}"#),
+        )
+        .unwrap();
+
+        let found_t3 = crate::quota::locate_t3_managed_agy_binary(home);
+        assert_eq!(found_t3.as_deref(), Some(managed_bin.as_path()));
+
+        // Custom `agyBin` in `client.json` takes precedence over PATH and managed paths
+        let custom_bin = home.join("custom-agy-cli");
+        fs::write(&custom_bin, "stub").unwrap();
+        let cfg = ClientConfig {
+            agy_bin: Some(custom_bin.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        write_json_atomic(&client_config_path(home), &cfg).unwrap();
+        let located = crate::quota::locate_agy_binary(home);
+        assert_eq!(located.as_deref(), Some(custom_bin.as_path()));
     }
 }

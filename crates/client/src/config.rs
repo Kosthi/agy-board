@@ -35,6 +35,8 @@ pub struct ClientConfig {
     pub extra_scan_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_gemini_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_bin: Option<String>,
 }
 
 /// Ultra-compact (<1KB) local cache read by `PreInvocation` hook in <2ms (zero DB scan, zero network).

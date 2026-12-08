@@ -7,7 +7,8 @@
 ///    (preserving and forwarding to the user's original `statusLine` command), receiving `{ email, plan_tier, quota }`.
 use crate::account::{DetectedAccount, record_active_account_from_email};
 use crate::config::{
-    parse_rfc3339_ms, quota_cache_path, read_json_opt, statusline_chain_path, write_json_atomic,
+    ClientConfig, client_config_path, parse_rfc3339_ms, quota_cache_path, read_json_opt,
+    statusline_chain_path, write_json_atomic,
 };
 use agy_board_protocol::{
     QUOTA_EPOCH_SENTINEL_MS, QuotaWindowEntry, SubscriptionQuotaReport, normalize_sha256_hex,
@@ -206,19 +207,120 @@ pub fn parse_agy_usage_json_output(
     })
 }
 
+fn current_t3_platform_arch() -> (&'static str, &'static str) {
+    let plat = if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else {
+        std::env::consts::ARCH
+    };
+    (plat, arch)
+}
+
+/// Discovers T3 Code's managed Antigravity CLI binary under
+/// `<T3CODE_HOME or ~/.t3>/tools/antigravity-acp/<platform>-<arch>/versions/<releaseId>/`.
+pub fn locate_t3_managed_agy_binary(home: &Path) -> Option<PathBuf> {
+    let (plat, arch) = current_t3_platform_arch();
+    let target_dir_name = format!("{plat}-{arch}");
+    let managed_exe_names: &[&str] = if cfg!(windows) {
+        &["agy.exe", "agy.cmd", "antigravity.exe", "agy"]
+    } else {
+        &["agy", "antigravity"]
+    };
+
+    let mut base_dirs = Vec::new();
+    if let Ok(t3_home) = env::var("T3CODE_HOME")
+        && !t3_home.trim().is_empty()
+    {
+        let p = PathBuf::from(t3_home.trim());
+        base_dirs.push(p.clone());
+        base_dirs.push(p.join("userdata"));
+    }
+    let default_t3 = home.join(".t3");
+    base_dirs.push(default_t3.clone());
+    base_dirs.push(default_t3.join("userdata"));
+    base_dirs.push(default_t3.join("dev"));
+
+    for base in base_dirs {
+        let managed = base
+            .join("tools")
+            .join("antigravity-acp")
+            .join(&target_dir_name);
+        if !managed.is_dir() {
+            continue;
+        }
+        // 1. Prefer the exact release named in `active.json`
+        let active_path = managed.join("active.json");
+        if let Some(active) = read_json_opt::<serde_json::Value>(&active_path)
+            && let Some(rel_id) = active.get("releaseId").and_then(|v| v.as_str())
+        {
+            let ver_dir = managed.join("versions").join(rel_id.trim());
+            for name in managed_exe_names {
+                let cand = ver_dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        // 2. Fallback: newest version directory under `versions/`
+        let versions_dir = managed.join("versions");
+        if let Ok(entries) = fs::read_dir(&versions_dir) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            for ver_dir in dirs {
+                for name in managed_exe_names {
+                    let cand = ver_dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn locate_agy_binary(home: &Path) -> Option<PathBuf> {
+    // 1. Explicit override via `AGY_BIN` env var or `client.json` (`agyBin`)
     if let Ok(explicit) = env::var("AGY_BIN") {
-        let p = PathBuf::from(explicit.trim());
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = crate::scanner::expand_tilde_path(home, trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(cfg) = read_json_opt::<ClientConfig>(&client_config_path(home))
+        && let Some(explicit) = cfg.agy_bin
+        && !explicit.trim().is_empty()
+    {
+        let p = crate::scanner::expand_tilde_path(home, &explicit);
         if p.is_file() {
             return Some(p);
         }
     }
+
     let exe_names: &[&str] = if cfg!(windows) {
         &["agy.exe", "agy.cmd", "agy.bat", "agy"]
     } else {
         &["agy"]
     };
 
+    // 2. Search system PATH
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             for name in exe_names {
@@ -230,13 +332,80 @@ pub fn locate_agy_binary(home: &Path) -> Option<PathBuf> {
         }
     }
 
-    let extra_dirs = [
+    // 3. Well-known standalone & desktop install directories across Windows / macOS / Linux
+    let mut extra_dirs = vec![
         home.join(".local").join("bin"),
         home.join(".antigravity").join("bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"),
+        home.join(".antigravity").join("antigravity").join("bin"),
     ];
+
+    if cfg!(windows) {
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            let lad = PathBuf::from(local_app_data.trim());
+            // Official Windows standalone `agy` installer: `%LOCALAPPDATA%\agy\bin\agy.exe`
+            extra_dirs.push(lad.join("agy").join("bin"));
+            extra_dirs.push(lad.join("Programs").join("agy").join("bin"));
+            extra_dirs.push(lad.join("Programs").join("Antigravity").join("bin"));
+            extra_dirs.push(
+                lad.join("Programs")
+                    .join("Antigravity")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
+            extra_dirs.push(lad.join("Antigravity").join("bin"));
+        }
+        let fallback_lad = home.join("AppData").join("Local");
+        extra_dirs.push(fallback_lad.join("agy").join("bin"));
+        extra_dirs.push(fallback_lad.join("Programs").join("Antigravity").join("bin"));
+        extra_dirs.push(
+            fallback_lad
+                .join("Programs")
+                .join("Antigravity")
+                .join("resources")
+                .join("app")
+                .join("bin"),
+        );
+        if let Ok(appdata) = env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            extra_dirs.push(PathBuf::from(appdata.trim()).join("npm"));
+        }
+        if let Ok(pf) = env::var("ProgramFiles")
+            && !pf.trim().is_empty()
+        {
+            let pf_path = PathBuf::from(pf.trim());
+            extra_dirs.push(pf_path.join("agy").join("bin"));
+            extra_dirs.push(pf_path.join("Antigravity").join("bin"));
+            extra_dirs.push(
+                pf_path
+                    .join("Antigravity")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
+        }
+    } else {
+        extra_dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+            home.join(".nix-profile").join("bin"),
+            PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"),
+            home.join("Applications")
+                .join("Antigravity.app")
+                .join("Contents")
+                .join("Resources")
+                .join("app")
+                .join("bin"),
+            PathBuf::from("/usr/share/antigravity/bin"),
+            PathBuf::from("/opt/antigravity/bin"),
+        ]);
+    }
+
     for dir in extra_dirs {
         for name in exe_names {
             let cand = dir.join(name);
@@ -245,7 +414,9 @@ pub fn locate_agy_binary(home: &Path) -> Option<PathBuf> {
             }
         }
     }
-    None
+
+    // 4. Fallback: T3 Code managed Antigravity CLI (`~/.t3/tools/antigravity-acp/...`)
+    locate_t3_managed_agy_binary(home)
 }
 
 pub fn probe_agy_usage_cli(
@@ -255,11 +426,23 @@ pub fn probe_agy_usage_cli(
 ) -> AgyProbeOutcome {
     let Some(agy_bin) = locate_agy_binary(home) else {
         return AgyProbeOutcome::NotInstalled {
-            message: "未在 PATH 中检测到官方 `agy` CLI（如需自动采集 5h/周剩余额度，请安装或升级 Antigravity >= 1.5.22）".to_string(),
+            message: "Token 用量已正常统计；本机未检测到 `agy` CLI（不影响个人用量上报，家庭组只要任意成员装有 agy >= 1.5.22 即可显示 5h/周共享余量；如本机已安装可设置环境变量 `AGY_BIN` 或在 client.json 中配置 `agyBin`）".to_string(),
         };
     };
 
     probe_agy_usage_with_binary(&agy_bin, home, detected_account, now_ms)
+}
+
+fn build_agy_command(agy_bin: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(agy_bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW (0x08000000) so background sync never flashes a console window
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
 }
 
 pub fn probe_agy_usage_with_binary(
@@ -269,7 +452,7 @@ pub fn probe_agy_usage_with_binary(
     now_ms: i64,
 ) -> AgyProbeOutcome {
     // Check `agy --version` when available
-    if let Ok(ver_out) = Command::new(agy_bin).arg("--version").output()
+    if let Ok(ver_out) = build_agy_command(agy_bin).arg("--version").output()
         && ver_out.status.success()
     {
         let combined = format!(
@@ -290,7 +473,7 @@ pub fn probe_agy_usage_with_binary(
         }
     }
 
-    let output = match Command::new(agy_bin).args(["usage", "--json"]).output() {
+    let output = match build_agy_command(agy_bin).args(["usage", "--json"]).output() {
         Ok(o) => o,
         Err(e) => {
             return AgyProbeOutcome::Failed {
