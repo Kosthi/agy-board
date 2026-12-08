@@ -230,6 +230,11 @@ pub fn execute_sync(
     refresh_quota: bool,
     dry_run: bool,
 ) -> Result<(BuiltSyncBundle, Option<SyncResponse>), String> {
+    if !dry_run
+        && let Ok(exe) = std::env::current_exe()
+    {
+        crate::hook::ensure_secondary_profile_hooks(home, &exe);
+    }
     let bundle = build_sync_bundle(home, cfg, full_sync, refresh_quota);
 
     if dry_run {

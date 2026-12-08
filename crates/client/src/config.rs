@@ -31,6 +31,10 @@ pub struct ClientConfig {
     pub device_id: Option<String>,
     #[serde(default)]
     pub sync_interval_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_scan_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_gemini_dirs: Vec<String>,
 }
 
 /// Ultra-compact (<1KB) local cache read by `PreInvocation` hook in <2ms (zero DB scan, zero network).
@@ -131,6 +135,10 @@ pub fn statusline_chain_path(home: &Path) -> PathBuf {
 
 pub fn last_payload_path(home: &Path) -> PathBuf {
     config_dir(home).join("last-payload.json")
+}
+
+pub fn discovered_roots_path(home: &Path) -> PathBuf {
+    config_dir(home).join("discovered-roots.json")
 }
 
 pub fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Option<T> {

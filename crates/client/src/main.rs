@@ -95,6 +95,11 @@ fn cmd_join(
         let _ = fs::remove_file(account_ledger_path(home));
     }
 
+    let (prev_extra_scan, prev_extra_gemini) = prev_cfg
+        .as_ref()
+        .map(|p| (p.extra_scan_dirs.clone(), p.extra_gemini_dirs.clone()))
+        .unwrap_or_default();
+
     let cfg = ClientConfig {
         url: decoded.url.clone(),
         token: decoded.token,
@@ -112,6 +117,8 @@ fn cmd_join(
         expected_email_hash: expected_hash,
         device_id: Some(device_id),
         sync_interval_seconds: Some(60),
+        extra_scan_dirs: prev_extra_scan,
+        extra_gemini_dirs: prev_extra_gemini,
     };
     write_json_atomic(&client_config_path(home), &cfg)?;
 
@@ -135,8 +142,13 @@ fn cmd_join(
         && let Ok(rep) = install_hooks(home, &exe)
     {
         println!(
-            "🔗 已配置零阻塞 Hook ({}) 与 CLI statusLine 串联{}",
+            "🔗 已配置零阻塞 Hook ({}{}) 与 CLI statusLine 串联{}",
             rep.hooks_file.display(),
+            if rep.secondary_hooks_installed > 0 {
+                format!(" + {} 个 T3/隔离实例", rep.secondary_hooks_installed)
+            } else {
+                String::new()
+            },
             rep.chained_statusline
                 .as_ref()
                 .map(|c| format!("（已保留原命令: {c}）"))
@@ -424,6 +436,13 @@ fn print_hook_report(rep: &hook::HookStatusReport) {
         if rep.hook_installed { "已安装" } else { "未安装" },
         rep.hooks_file.display()
     );
+    if !rep.secondary_hooks_files.is_empty() {
+        println!(
+            "  T3 / 隔离实例 Hook   : 已同步 {}/{} 个隔离配置目录",
+            rep.secondary_hooks_installed,
+            rep.secondary_hooks_files.len()
+        );
+    }
     println!(
         "  /family Skill        : {} ({})",
         if rep.skill_installed { "已安装" } else { "未安装" },
@@ -1007,5 +1026,70 @@ mod tests {
         let restored: serde_json::Value =
             serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
         assert_eq!(restored["statusLine"]["command"], "echo custom-bar");
+    }
+
+    #[test]
+    fn t3_code_isolated_profiles_are_scanned_and_hooked_automatically() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+
+        // Simulate a T3 Code isolated Antigravity ACP profile:
+        // ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/conversations/t3-session.db
+        let t3_profile = home
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join("ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32");
+        let t3_conv = t3_profile.join("antigravity-acp").join("conversations");
+        fs::create_dir_all(&t3_conv).unwrap();
+
+        let db_path = t3_conv.join("t3-session.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, metadata BLOB);")
+            .unwrap();
+        let stamp = pb_num(1, 1_796_700_500u64);
+        let mut usage = Vec::new();
+        usage.extend(pb_num(1, 1026)); // claude-opus-4-6
+        usage.extend(pb_num(2, 2500));
+        usage.extend(pb_num(3, 600));
+        usage.extend(pb_str(11, "t3-resp-1"));
+        let mut step_blob = Vec::new();
+        step_blob.extend(pb_bytes(9, &usage));
+        step_blob.extend(pb_bytes(8, &stamp));
+        conn.execute("INSERT INTO steps VALUES (0, 15, 3, ?1)", (&step_blob,))
+            .unwrap();
+        drop(conn);
+
+        // 1. Default conversation scanner must automatically discover & read T3 Code's isolated DB
+        let scan = crate::scanner::scan_local_conversations(home, true);
+        assert_eq!(scan.scanned_dbs, 1);
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.records[0].source, "cli");
+        assert_eq!(scan.records[0].model, "claude-opus-4-6");
+        assert_eq!(scan.records[0].uncached_input, 2500);
+        assert_eq!(scan.records[0].output, 600);
+
+        // 2. `install_hooks` must also write `<t3_profile>/config/hooks.json`
+        let fake_exe = home.join("agy-board");
+        let rep = install_hooks(home, &fake_exe).unwrap();
+        assert!(rep.hook_installed);
+        assert_eq!(rep.secondary_hooks_installed, 1);
+        let t3_hooks_file = t3_profile.join("config").join("hooks.json");
+        assert!(t3_hooks_file.is_file());
+
+        // 3. Mid-turn `PreInvocation` (`invocationNum > 0`) returns `{}` immediately
+        let mid_turn = handle_pre_invocation_payload(
+            home,
+            None,
+            &serde_json::json!({ "invocationNum": 2, "lastUserInput": "/family" }),
+            1_796_700_600_000,
+        );
+        assert_eq!(mid_turn, serde_json::json!({}));
+
+        // 4. `uninstall_hooks` cleans up both `~/.gemini/config/hooks.json` and T3 profile's `hooks.json`
+        let rep_off = uninstall_hooks(home).unwrap();
+        assert!(!rep_off.hook_installed);
+        assert_eq!(rep_off.secondary_hooks_installed, 0);
     }
 }

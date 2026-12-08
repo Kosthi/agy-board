@@ -1,4 +1,7 @@
-use crate::config::{read_json_opt, scan_cache_path, write_json_compact_atomic};
+use crate::config::{
+    ClientConfig, client_config_path, discovered_roots_path, read_json_opt, scan_cache_path,
+    write_json_compact_atomic,
+};
 use crate::protobuf::{DecodedTurnMeta, decode_trajectory_timestamp_ms, decode_turn_metadata};
 use agy_board_protocol::{
     DEFAULT_LOOKBACK_DAYS, HourlyBucket, estimate_usage_usd, is_concrete_model, lookup_model_enum,
@@ -49,19 +52,149 @@ pub struct ScanOutcome {
     pub errors: Vec<String>,
 }
 
+pub fn discover_t3_antigravity_profile_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut state_dirs = Vec::new();
+    if let Ok(t3_home) = std::env::var("T3CODE_HOME") {
+        let trimmed = t3_home.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed);
+            state_dirs.push(base.join("userdata"));
+            state_dirs.push(base.join("dev"));
+            state_dirs.push(base);
+        }
+    }
+    let default_t3 = home.join(".t3");
+    state_dirs.push(default_t3.join("userdata"));
+    state_dirs.push(default_t3.join("dev"));
+
+    let mut seen = HashSet::new();
+    let mut profiles = Vec::new();
+    for state_dir in state_dirs {
+        let providers_dir = state_dir.join("providers").join("antigravity");
+        let Ok(entries) = fs::read_dir(&providers_dir) else {
+            continue;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(canon) {
+                profiles.push(path);
+            }
+        }
+    }
+    profiles
+}
+
+pub fn expand_tilde_path(home: &Path, raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        home.join(rest)
+    } else if trimmed == "~" {
+        home.to_path_buf()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn classify_root_source(dir: &Path) -> &'static str {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("cli") || lower.contains("acp") {
+        "cli"
+    } else {
+        "desktop"
+    }
+}
+
 pub fn default_conversation_roots(home: &Path) -> Vec<(&'static str, PathBuf)> {
-    vec![
-        (
-            "desktop",
-            home.join(".gemini").join("antigravity").join("conversations"),
-        ),
-        (
-            "cli",
-            home.join(".gemini")
-                .join("antigravity-cli")
-                .join("conversations"),
-        ),
-    ]
+    let mut roots = Vec::new();
+
+    if let Ok(configured) = std::env::var("ANTIGRAVITY_DATA_DIR") {
+        for raw in configured.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let expanded = expand_tilde_path(home, raw);
+            let nested = expanded.join("conversations");
+            let dir = if nested.is_dir() { nested } else { expanded };
+            roots.push((classify_root_source(&dir), dir));
+        }
+    }
+
+    if roots.is_empty() {
+        roots.extend([
+            (
+                "desktop",
+                home.join(".gemini").join("antigravity").join("conversations"),
+            ),
+            (
+                "desktop",
+                home.join(".gemini")
+                    .join("antigravity-ide")
+                    .join("conversations"),
+            ),
+            (
+                "desktop",
+                home.join(".gemini")
+                    .join("antigravity-backup")
+                    .join("conversations"),
+            ),
+            (
+                "desktop",
+                home.join(".config").join("antigravity").join("conversations"),
+            ),
+            (
+                "cli",
+                home.join(".gemini")
+                    .join("antigravity-cli")
+                    .join("conversations"),
+            ),
+        ]);
+    }
+
+    // T3 Code isolated Antigravity ACP profiles (`~/.t3/{userdata,dev}/providers/antigravity/<hash>/antigravity-acp/conversations`)
+    for profile_dir in discover_t3_antigravity_profile_dirs(home) {
+        let acp_root = profile_dir.join("antigravity-acp");
+        let conv_dir = acp_root.join("conversations");
+        roots.push(("cli", if conv_dir.is_dir() { conv_dir } else { acp_root }));
+    }
+
+    // User-configured extra third-party `--gemini-dir` / `--app-data-dir` directories in `client.json`
+    if let Some(cfg) = read_json_opt::<ClientConfig>(&client_config_path(home)) {
+        for raw in &cfg.extra_scan_dirs {
+            if !raw.trim().is_empty() {
+                let expanded = expand_tilde_path(home, raw);
+                let nested = expanded.join("conversations");
+                let dir = if nested.is_dir() { nested } else { expanded };
+                roots.push((classify_root_source(&dir), dir));
+            }
+        }
+        for raw in &cfg.extra_gemini_dirs {
+            if !raw.trim().is_empty() {
+                let gdir = expand_tilde_path(home, raw);
+                for sub in ["antigravity", "antigravity-cli", "antigravity-acp", "antigravity-ide"] {
+                    let conv = gdir.join(sub).join("conversations");
+                    roots.push((classify_root_source(&conv), conv));
+                }
+            }
+        }
+    }
+
+    // Auto-learned `<appDataDir>/conversations` captured passively from Hook `artifactDirectoryPath`
+    if let Some(discovered) = read_json_opt::<Vec<String>>(&discovered_roots_path(home)) {
+        for raw in discovered {
+            if !raw.trim().is_empty() {
+                let dir = PathBuf::from(raw.trim());
+                roots.push((classify_root_source(&dir), dir));
+            }
+        }
+    }
+
+    roots
 }
 
 fn file_mtime_ns_and_size(path: &Path) -> Option<(u128, u64, i64)> {
@@ -131,11 +264,16 @@ pub fn scan_conversation_roots(
     let mut errors = Vec::new();
     let mut dirty = false;
 
+    let mut seen_db_paths = HashSet::new();
     for (source, root_dir) in roots {
         let mut db_paths = Vec::new();
         collect_db_files(root_dir, &mut db_paths);
 
         for db_path in db_paths {
+            let canon_db = fs::canonicalize(&db_path).unwrap_or_else(|_| db_path.clone());
+            if !seen_db_paths.insert(canon_db) {
+                continue;
+            }
             let key = db_path.to_string_lossy().into_owned();
             let Some((mtime_ns, db_size, fallback_ms)) = file_mtime_ns_and_size(&db_path) else {
                 continue;

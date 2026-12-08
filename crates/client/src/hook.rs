@@ -9,10 +9,11 @@
 ///   throttled background sync if due.
 use crate::account::{extract_email_from_hook_json, record_active_account_from_email};
 use crate::config::{
-    ClientConfig, HookHintCache, client_config_path, hook_hint_path, now_ms, read_json_opt,
-    statusline_chain_path, sync_throttle_path, write_bytes_atomic, write_json_atomic,
-    write_json_compact_atomic,
+    ClientConfig, HookHintCache, client_config_path, discovered_roots_path, hook_hint_path, now_ms,
+    read_json_opt, statusline_chain_path, sync_throttle_path, write_bytes_atomic,
+    write_json_atomic, write_json_compact_atomic,
 };
+use crate::scanner::{discover_t3_antigravity_profile_dirs, expand_tilde_path};
 use crate::quota::{
     ChainedStatusLine, format_compact_statusline, ingest_statusline_payload, inspect_statusline_tap,
     install_statusline_tap, is_managed_statusline_command, uninstall_statusline_tap,
@@ -58,6 +59,8 @@ struct ThrottleLock {
 #[derive(Debug, Clone)]
 pub struct HookStatusReport {
     pub hooks_file: PathBuf,
+    pub secondary_hooks_files: Vec<PathBuf>,
+    pub secondary_hooks_installed: usize,
     pub skill_file: PathBuf,
     pub settings_file: PathBuf,
     pub hook_installed: bool,
@@ -77,6 +80,31 @@ pub fn agy_skill_path(home: &Path) -> PathBuf {
         .join("SKILL.md")
 }
 
+pub fn agy_config_skill_path(home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("family")
+        .join("SKILL.md")
+}
+
+pub fn secondary_gemini_hooks_paths(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = discover_t3_antigravity_profile_dirs(home);
+    if let Some(cfg) = read_json_opt::<ClientConfig>(&client_config_path(home)) {
+        for raw in &cfg.extra_gemini_dirs {
+            if !raw.trim().is_empty() {
+                let expanded = expand_tilde_path(home, raw);
+                if expanded.is_dir() && !dirs.contains(&expanded) {
+                    dirs.push(expanded);
+                }
+            }
+        }
+    }
+    dirs.into_iter()
+        .map(|d| d.join("config").join("hooks.json"))
+        .collect()
+}
+
 fn quote_exe(exe: &Path) -> String {
     let s = exe.to_string_lossy();
     if cfg!(windows) {
@@ -90,14 +118,17 @@ fn quote_exe(exe: &Path) -> String {
     }
 }
 
-pub fn install_hooks(home: &Path, exe_path: &Path) -> Result<HookStatusReport, String> {
-    let now = now_ms();
-    let skill_file = agy_skill_path(home);
-    write_bytes_atomic(&skill_file, FAMILY_SKILL_MD.as_bytes())?;
+fn is_hook_entry_present(hooks_file: &Path) -> bool {
+    fs::read(hooks_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get(HOOK_ENTRY_NAME).cloned())
+        .is_some_and(|v| v.is_object())
+}
 
-    let hooks_file = agy_hooks_path(home);
+fn upsert_hook_entry_in_file(hooks_file: &Path, exe_path: &Path) -> Result<(), String> {
     let mut root: serde_json::Map<String, serde_json::Value> = if hooks_file.exists() {
-        let bytes = fs::read(&hooks_file).map_err(|e| e.to_string())?;
+        let bytes = fs::read(hooks_file).map_err(|e| e.to_string())?;
         serde_json::from_slice(&bytes)
             .map_err(|e| format!("无法解析 {}: {e}", hooks_file.display()))?
     } else {
@@ -124,7 +155,50 @@ pub fn install_hooks(home: &Path, exe_path: &Path) -> Result<HookStatusReport, S
             ]
         }),
     );
-    write_json_atomic(&hooks_file, &root)?;
+    write_json_atomic(hooks_file, &root)
+}
+
+fn remove_hook_entry_in_file(hooks_file: &Path) -> Result<(), String> {
+    if hooks_file.exists()
+        && let Ok(bytes) = fs::read(hooks_file)
+        && let Ok(mut root) =
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+        && root.remove(HOOK_ENTRY_NAME).is_some()
+    {
+        write_json_atomic(hooks_file, &root)?;
+    }
+    Ok(())
+}
+
+/// Automatically syncs `hooks.json` into any newly created isolated Antigravity profiles
+/// (e.g. T3 Code `~/.t3/userdata/providers/antigravity/<hash>/config/hooks.json`) whenever
+/// global hooks are active.
+pub fn ensure_secondary_profile_hooks(home: &Path, exe_path: &Path) {
+    if !is_hook_entry_present(&agy_hooks_path(home)) {
+        return;
+    }
+    for sec_hooks in secondary_gemini_hooks_paths(home) {
+        if !is_hook_entry_present(&sec_hooks) {
+            let _ = upsert_hook_entry_in_file(&sec_hooks, exe_path);
+        }
+    }
+}
+
+pub fn install_hooks(home: &Path, exe_path: &Path) -> Result<HookStatusReport, String> {
+    let now = now_ms();
+    let skill_file = agy_skill_path(home);
+    write_bytes_atomic(&skill_file, FAMILY_SKILL_MD.as_bytes())?;
+    // Also write into `~/.gemini/config/skills/family/SKILL.md` (which T3 Code symlinks into private GEMINI_HOME)
+    let config_skill_file = agy_config_skill_path(home);
+    let _ = write_bytes_atomic(&config_skill_file, FAMILY_SKILL_MD.as_bytes());
+
+    let hooks_file = agy_hooks_path(home);
+    upsert_hook_entry_in_file(&hooks_file, exe_path)?;
+
+    for sec_hooks in secondary_gemini_hooks_paths(home) {
+        let _ = upsert_hook_entry_in_file(&sec_hooks, exe_path);
+    }
+
     let _ = install_statusline_tap(home, exe_path, now)?;
 
     Ok(inspect_hooks(home))
@@ -132,20 +206,18 @@ pub fn install_hooks(home: &Path, exe_path: &Path) -> Result<HookStatusReport, S
 
 pub fn uninstall_hooks(home: &Path) -> Result<HookStatusReport, String> {
     let hooks_file = agy_hooks_path(home);
-    if hooks_file.exists()
-        && let Ok(bytes) = fs::read(&hooks_file)
-        && let Ok(mut root) =
-            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
-        && root.remove(HOOK_ENTRY_NAME).is_some()
-    {
-        write_json_atomic(&hooks_file, &root)?;
+    remove_hook_entry_in_file(&hooks_file)?;
+
+    for sec_hooks in secondary_gemini_hooks_paths(home) {
+        let _ = remove_hook_entry_in_file(&sec_hooks);
     }
 
-    let skill_file = agy_skill_path(home);
-    if let Some(skill_dir) = skill_file.parent()
-        && skill_dir.exists()
-    {
-        let _ = fs::remove_dir_all(skill_dir);
+    for sf in [agy_skill_path(home), agy_config_skill_path(home)] {
+        if let Some(skill_dir) = sf.parent()
+            && skill_dir.exists()
+        {
+            let _ = fs::remove_dir_all(skill_dir);
+        }
     }
 
     let _ = uninstall_statusline_tap(home)?;
@@ -154,19 +226,22 @@ pub fn uninstall_hooks(home: &Path) -> Result<HookStatusReport, String> {
 
 pub fn inspect_hooks(home: &Path) -> HookStatusReport {
     let hooks_file = agy_hooks_path(home);
+    let secondary_hooks_files = secondary_gemini_hooks_paths(home);
+    let secondary_hooks_installed = secondary_hooks_files
+        .iter()
+        .filter(|p| is_hook_entry_present(p))
+        .count();
     let skill_file = agy_skill_path(home);
     let settings_file = crate::quota::agy_cli_settings_path(home);
 
-    let hook_installed = fs::read(&hooks_file)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get(HOOK_ENTRY_NAME).cloned())
-        .is_some_and(|v| v.is_object());
+    let hook_installed = is_hook_entry_present(&hooks_file);
     let skill_installed = skill_file.is_file();
     let (statusline_installed, chained_statusline) = inspect_statusline_tap(home);
 
     HookStatusReport {
         hooks_file,
+        secondary_hooks_files,
+        secondary_hooks_installed,
         skill_file,
         settings_file,
         hook_installed,
@@ -267,6 +342,15 @@ pub fn handle_pre_invocation_payload(
     payload: &serde_json::Value,
     now_ms: i64,
 ) -> serde_json::Value {
+    // Only evaluate on the initial turn invocation (`invocationNum == 0`); skip mid-turn tool-call rounds.
+    if payload
+        .get("invocationNum")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        > 0
+    {
+        return serde_json::json!({});
+    }
     let raw_input = payload
         .get("lastUserInput")
         .or_else(|| payload.get("prompt"))
@@ -415,6 +499,33 @@ fn render_cached_hint_markdown(h: &HookHintCache) -> String {
     )
 }
 
+fn record_discovered_conversation_root_from_hook(home: &Path, payload: &serde_json::Value) {
+    let Some(artifact_dir) = payload.get("artifactDirectoryPath").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let artifact_path = Path::new(artifact_dir.trim());
+    let Some(brain_dir) = artifact_path.parent() else {
+        return;
+    };
+    if brain_dir.file_name().and_then(|s| s.to_str()) != Some("brain") {
+        return;
+    }
+    let Some(app_data_dir) = brain_dir.parent() else {
+        return;
+    };
+    let conv_dir = app_data_dir.join("conversations");
+    if !conv_dir.is_dir() {
+        return;
+    }
+    let conv_str = conv_dir.to_string_lossy().into_owned();
+    let disc_path = discovered_roots_path(home);
+    let mut existing: Vec<String> = read_json_opt(&disc_path).unwrap_or_default();
+    if !existing.contains(&conv_str) && existing.len() < 32 {
+        existing.push(conv_str);
+        let _ = write_json_compact_atomic(&disc_path, &existing);
+    }
+}
+
 pub fn run_hook_event(home: &Path, event: &str) {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
@@ -428,11 +539,13 @@ pub fn run_hook_event(home: &Path, event: &str) {
             println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string()));
         }
         "stop" => {
+            record_discovered_conversation_root_from_hook(home, &payload);
             if let Some(email) = extract_email_from_hook_json(&payload) {
                 let _ = record_active_account_from_email(home, &email, "cli", "stop-hook", now);
             }
+            let rep = inspect_hooks(home);
             if let Some(exe) = &exe_opt
-                && inspect_hooks(home).hook_installed
+                && (rep.hook_installed || rep.secondary_hooks_installed > 0)
             {
                 let _ = maybe_trigger_throttled_bg_sync(home, exe, now);
             }

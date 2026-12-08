@@ -267,7 +267,7 @@ export async function buildBoardPayload(params: {
     list.push({
       tag: cleanId ? `#${cleanId.slice(-4)}` : "#dev",
       platform: d.platform || "Desktop",
-      clientVersion: d.client_version || "0.1.0",
+      clientVersion: d.client_version || "0.1.1",
       lastSeenAt: Number(d.last_seen_at) || 0,
     });
     devicesByMember.set(d.member_id, list);
@@ -548,7 +548,7 @@ export async function buildBoardPayload(params: {
   return {
     ok: true,
     boardTitle,
-    serverVersion: "0.1.0",
+    serverVersion: "0.1.1",
     period,
     sourceFilter,
     generatedAt: now,
