@@ -18,6 +18,7 @@ import {
 import {
   buildSharedQuotaOverview,
   HOUR_MS,
+  resolveMemberAllocations,
   round1,
   round4,
   type SharedQuotaOverview,
@@ -103,7 +104,9 @@ export interface BoardMemberSummary {
   estUsd: number;
   sharePct: number;
   allocatedPct: number;
+  isCustomQuota: boolean;
   weeklyPoolDropSharePct: number;
+  personalQuotaUsedPct: number;
   topModel: { label: string; sharePct: number } | null;
   devices: MemberDeviceSummary[];
   models: Array<{ label: string; family: ModelFamily; tokens: number; steps: number; estUsd: number; sharePct: number }>;
@@ -394,15 +397,17 @@ export async function buildBoardPayload(params: {
     modelMap.set(dispLabel, gEntry);
   }
 
-  // Extract weekly pool attributed drop per member
+  // Extract weekly pool attributed drop per member & resolved percentage allocations
   const gwPool = sharedQuota.pools.find((p) => p.pool === "gemini-weekly");
   const tpwPool = sharedQuota.pools.find((p) => p.pool === "3p-weekly");
-
-  const allocatedPct =
-    members.length > 0 ? round1(100 / members.length) : 100;
+  const allocations = resolveMemberAllocations(members);
 
   let onlineCount = 0;
   const memberRows: BoardMemberSummary[] = members.map((m) => {
+    const alloc = allocations.get(m.id) ?? {
+      quotaPct: members.length > 0 ? round1(100 / members.length) : 100,
+      isCustom: false,
+    };
     const acc = accByMember.get(m.id);
     const input = acc?.input ?? 0;
     const output = acc?.output ?? 0;
@@ -451,6 +456,11 @@ export async function buildBoardPayload(params: {
     const gwAttr = gwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
     const tpwAttr = tpwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
     const weeklyPoolDropSharePct = round1(Math.max(gwAttr, tpwAttr));
+    // How much of their personal allocated share of the weekly pool has been consumed:
+    // e.g. if member used 5% of total weekly pool and their allocated limit is 25%, personalQuotaUsedPct = 20.0%
+    const personalQuotaUsedPct = sharedQuota.configured
+      ? round1((weeklyPoolDropSharePct / Math.max(0.5, alloc.quotaPct)) * 100)
+      : round1((round1(ratio * 100) / Math.max(0.5, alloc.quotaPct)) * 100);
 
     const dMap = member7dMap.get(m.id);
     const daily7d: MemberDailyBar[] = [];
@@ -488,8 +498,10 @@ export async function buildBoardPayload(params: {
       steps,
       estUsd: round4(usd),
       sharePct: round1(ratio * 100),
-      allocatedPct,
+      allocatedPct: alloc.quotaPct,
+      isCustomQuota: alloc.isCustom,
       weeklyPoolDropSharePct,
+      personalQuotaUsedPct,
       topModel,
       devices: devicesByMember.get(m.id) ?? [],
       models: mModels.slice(0, 6),

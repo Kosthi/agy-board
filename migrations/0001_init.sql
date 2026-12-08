@@ -15,9 +15,11 @@ CREATE TABLE IF NOT EXISTS members (
   token_hash TEXT NOT NULL UNIQUE,
   expected_email_hash TEXT,
   email_hint TEXT,
+  quota_pct REAL,
   active INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
   last_seen_at INTEGER,
+  last_coverage_at INTEGER,
   last_client_version TEXT,
   last_account_status TEXT DEFAULT 'unknown'
 );

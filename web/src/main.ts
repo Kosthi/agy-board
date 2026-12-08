@@ -470,6 +470,8 @@ root.addEventListener("submit", async (ev) => {
     const name = String(fd.get("name") || "").trim();
     const email = String(fd.get("email") || "").trim();
     const role = String(fd.get("role") || "member") === "admin" ? "admin" : "member";
+    const rawQuota = String(fd.get("quotaPct") || "").trim();
+    const quotaPct = rawQuota ? Number(rawQuota) : undefined;
     const webUsername = String(fd.get("webUsername") || "").trim();
     const webPassword = String(fd.get("webPassword") || "");
     if (!name) return;
@@ -482,6 +484,7 @@ root.addEventListener("submit", async (ev) => {
         name,
         ...(email ? { email } : {}),
         role,
+        ...(quotaPct && Number.isFinite(quotaPct) && quotaPct > 0 ? { quotaPct } : {}),
         ...(webUsername && webPassword ? { webUsername, webPassword } : {}),
       });
       state.latestInvite = created;

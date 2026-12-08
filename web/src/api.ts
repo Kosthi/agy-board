@@ -100,6 +100,7 @@ export async function createMember(input: {
   name: string;
   email?: string;
   role: "member" | "admin";
+  quotaPct?: number;
   webUsername?: string;
   webPassword?: string;
 }): Promise<CreateMemberResponse> {

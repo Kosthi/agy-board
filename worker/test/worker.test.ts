@@ -400,9 +400,30 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     expect(board.sharedQuota.configured).toBe(true);
     expect(board.sharedQuota.planTier).toBe("Google AI Ultra");
 
-    const gwPool = board.sharedQuota.pools.find((p) => p.pool === "gemini-weekly")!;
+    const gwPool = board.sharedQuota.pools.find((p) => p.pool === "gemini-weekly") as unknown as {
+      remainingPct: number;
+      consumedPct: number;
+      dropPct: number;
+      reconciliationStatus: string;
+      coveredMembers: number;
+      memberCount: number;
+      impliedTotalPoolUsd: number;
+      usdPerPct: number;
+      memberShares: Array<{
+        memberName: string;
+        usageSharePct: number;
+        attributedDropPct: number;
+      }>;
+    };
     expect(gwPool.remainingPct).toBe(60);
+    expect(gwPool.consumedPct).toBe(40);
     expect(gwPool.dropPct).toBe(40);
+    // Both Alice and Bob synced up to `now` -> 100% reconciled (2/2), and $4.00 / 40% => $0.10/1% => $10.00 implied 100% weekly pool!
+    expect(gwPool.reconciliationStatus).toBe("reconciled");
+    expect(gwPool.coveredMembers).toBe(2);
+    expect(gwPool.memberCount).toBe(2);
+    expect(gwPool.usdPerPct).toBeCloseTo(0.1, 3);
+    expect(gwPool.impliedTotalPoolUsd).toBeCloseTo(10.0, 2);
     // Alice has 75% of Gemini usage ($3/$4) -> 75% * 40% drop = 30% attributed drop!
     // Bob has 25% of Gemini usage ($1/$4) -> 25% * 40% drop = 10% attributed drop!
     const aliceShare = gwPool.memberShares.find((s) => s.memberName === "Alice")!;

@@ -13,9 +13,11 @@ export interface MemberRow {
   token_hash: string;
   expected_email_hash: string | null;
   email_hint: string | null;
+  quota_pct: number | null;
   active: number;
   created_at: number;
   last_seen_at: number | null;
+  last_coverage_at: number | null;
   last_client_version: string | null;
   last_account_status: string | null;
 }
@@ -88,9 +90,11 @@ export const INIT_STATEMENTS: readonly string[] = [
     token_hash TEXT NOT NULL UNIQUE,
     expected_email_hash TEXT,
     email_hint TEXT,
+    quota_pct REAL,
     active INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER,
+    last_coverage_at INTEGER,
     last_client_version TEXT,
     last_account_status TEXT DEFAULT 'unknown'
   )`,
@@ -185,11 +189,17 @@ export const INIT_STATEMENTS: readonly string[] = [
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (BOOTSTRAPPED.has(db)) return;
   await db.batch(INIT_STATEMENTS.map((sql) => db.prepare(sql)));
-  // Idempotent migration for existing deployments that created web_sessions before user_id was added
-  try {
-    await db.prepare("ALTER TABLE web_sessions ADD COLUMN user_id TEXT").run();
-  } catch {
-    // Column already exists
+  // Idempotent column migrations for existing D1 deployments
+  for (const alterSql of [
+    "ALTER TABLE web_sessions ADD COLUMN user_id TEXT",
+    "ALTER TABLE members ADD COLUMN quota_pct REAL",
+    "ALTER TABLE members ADD COLUMN last_coverage_at INTEGER",
+  ]) {
+    try {
+      await db.prepare(alterSql).run();
+    } catch {
+      // Column already exists
+    }
   }
   BOOTSTRAPPED.add(db);
 }

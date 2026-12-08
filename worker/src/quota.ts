@@ -10,6 +10,13 @@ export const HOUR_MS = 3_600_000;
 export const QUOTA_EPOCH_SENTINEL_MS = 86_400_000;
 export const RESET_TOLERANCE_MS = 10 * 60_000; // ±10 分钟容差
 
+export type PoolReconciliationStatus =
+  | "unconfigured"
+  | "idle"
+  | "reconciled"
+  | "pending_sync"
+  | "unattributed";
+
 export interface PoolSpec {
   id: "gemini-5h" | "gemini-weekly" | "3p-5h" | "3p-weekly";
   label: string;
@@ -99,10 +106,21 @@ export interface SharedPoolStatus {
   family: ModelFamily;
   window: "5h" | "weekly";
   remainingPct: number | null;
+  consumedPct: number | null;
   previousPct: number | null;
   dropPct: number | null;
   resetAt: number | null;
   observedAt: number | null;
+  cycleTokens: number;
+  cycleUsd: number;
+  coveredMembers: number;
+  memberCount: number;
+  missingMembers: string[];
+  reconciliationStatus: PoolReconciliationStatus;
+  usdPerPct: number | null;
+  impliedTotalPoolUsd: number | null;
+  tokensPerPct: number | null;
+  impliedTotalPoolTokens: number | null;
   memberShares: SharedPoolMemberShare[];
 }
 
@@ -110,11 +128,21 @@ export interface SharedQuotaOverview {
   configured: boolean;
   planTier: string;
   observedAt: number | null;
+  contributorCount: number;
+  latestContributorName: string;
+  reconciliationStatus: PoolReconciliationStatus;
+  coveredMembers: number;
+  memberCount: number;
+  missingMembers: string[];
   pools: SharedPoolStatus[];
 }
 
 export function round1(n: number): number {
   return Math.round(n * 10) / 10;
+}
+
+export function round2(n: number): number {
+  return Math.round(n * 100) / 100;
 }
 
 export function round4(n: number): number {
@@ -225,13 +253,6 @@ interface PoolCandidate {
   observedAt: number;
 }
 
-/**
- * Masterless monotonic consensus for a single shared quota pool:
- * - Groups active unexpired observations (`resetAt > now`) by the latest active `resetAt` (±10m tolerance).
- * - Filters out single-member impossible low outliers when 2+ peers recently agree >= 25% higher.
- * - Within the same cycle window, picks the monotonically lowest remaining percentage.
- * - Expired reset timestamps (`resetAt <= now`) automatically evaluate to `100%` remaining.
- */
 export function reconcilePoolConsensus(
   candidates: readonly PoolCandidate[],
   now: number,
@@ -263,7 +284,6 @@ export function reconcilePoolConsensus(
       (a, b) => b.observedAt - a.observedAt || (b.rawReset ?? 0) - (a.rawReset ?? 0),
     )[0]!;
 
-    // Early-reset guard: if Google reset the pool early and a strictly newer observation reports ~100% with no reset_time
     const earlyResets = annotated.filter(
       (c) =>
         !c.rawReset &&
@@ -369,7 +389,6 @@ export async function upsertMemberQuotaAndCycles(
     )
     .run();
 
-  // Recompute consensus cycles across active members
   const snapRes = await db
     .prepare(
       `SELECT q.* FROM member_quota_snapshots q
@@ -418,7 +437,6 @@ export async function upsertMemberQuotaAndCycles(
       startPct = Math.max(prev.start_pct, consensus.remainingPct, 100);
       startedAt = prev.started_at;
       resetAt = consensus.resetAt ?? prev.reset_at;
-      // Monotonic protection within the same reset cycle
       remainingPct = Math.min(prev.remaining_pct, consensus.remainingPct);
       previousPct =
         remainingPct < prev.remaining_pct ? prev.remaining_pct : prev.previous_pct;
@@ -489,8 +507,61 @@ function pickConsensusPlanTier(snapshots: readonly MemberQuotaSnapshotRow[]): st
 }
 
 /**
- * Evaluates all 4 shared quota pools via monotonic consensus and computes each member's
- * proportional share of the cycle's `drop_pct` based on their same-model-family usage.
+ * Resolves each active member's percentage quota allocation (manual pins + automatic equal split of remainder).
+ */
+export function resolveMemberAllocations(members: readonly MemberRow[]): Map<string, { quotaPct: number; isCustom: boolean }> {
+  const result = new Map<string, { quotaPct: number; isCustom: boolean }>();
+  if (members.length === 0) return result;
+
+  const entries = members.map((m) => {
+    const raw = m.quota_pct;
+    const num = raw !== null && raw !== undefined ? Number(raw) : NaN;
+    const isCustom = Number.isFinite(num) && num > 0;
+    return {
+      id: m.id,
+      pinned: isCustom ? Math.min(100, Math.max(0.5, num)) : null,
+      isCustom,
+    };
+  });
+
+  const pinned = entries.filter((e) => e.isCustom);
+  const auto = entries.filter((e) => !e.isCustom);
+  const pinnedSum = pinned.reduce((s, e) => s + (e.pinned ?? 0), 0);
+
+  if (pinned.length === 0) {
+    const eq = round1(100 / entries.length);
+    for (const e of entries) result.set(e.id, { quotaPct: eq, isCustom: false });
+    return result;
+  }
+
+  if (pinnedSum <= 100) {
+    const rem = Math.max(0, 100 - pinnedSum);
+    const autoShare = auto.length > 0 ? round1(Math.max(0.1, rem / auto.length)) : 0;
+    for (const e of entries) {
+      result.set(e.id, {
+        quotaPct: e.isCustom ? round1(e.pinned!) : autoShare,
+        isCustom: e.isCustom,
+      });
+    }
+    return result;
+  }
+
+  const autoNom = auto.length > 0 ? Math.max(5, 100 / entries.length) : 0;
+  const weightSum = pinnedSum + auto.length * autoNom;
+  for (const e of entries) {
+    const w = e.isCustom ? e.pinned! : autoNom;
+    result.set(e.id, {
+      quotaPct: round1((w / weightSum) * 100),
+      isCustom: e.isCustom,
+    });
+  }
+  return result;
+}
+
+/**
+ * Evaluates all 4 shared quota pools via monotonic consensus, verifies sync coverage across
+ * all family members ("是不是都统计到位了"), derives implied 100% total weekly pool capacity,
+ * and computes each member's proportional share of the consumed official limit.
  */
 export function buildSharedQuotaOverview(params: {
   members: readonly MemberRow[];
@@ -501,23 +572,47 @@ export function buildSharedQuotaOverview(params: {
 }): SharedQuotaOverview {
   const { members, snapshots, cycles, buckets, now } = params;
   const activeMemberIds = new Set(members.map((m) => m.id));
-  const validSnapshots = snapshots.filter((s) => activeMemberIds.has(s.member_id));
+  const memberNameById = new Map(members.map((m) => [m.id, m.name]));
+  const validSnapshots = snapshots
+    .filter((s) => activeMemberIds.has(s.member_id))
+    .sort((a, b) => (Number(b.observed_at) || 0) - (Number(a.observed_at) || 0));
+
+  const latestContributorName = validSnapshots[0]
+    ? memberNameById.get(validSnapshots[0].member_id) || ""
+    : "";
 
   if (validSnapshots.length === 0 && cycles.length === 0) {
     return {
       configured: false,
       planTier: "",
       observedAt: null,
+      contributorCount: 0,
+      latestContributorName: "",
+      reconciliationStatus: "unconfigured",
+      coveredMembers: 0,
+      memberCount: members.length,
+      missingMembers: members.map((m) => m.name),
       pools: POOL_SPECS.map((spec) => ({
         pool: spec.id,
         label: spec.label,
         family: spec.family,
         window: spec.window,
         remainingPct: null,
+        consumedPct: null,
         previousPct: null,
         dropPct: null,
         resetAt: null,
         observedAt: null,
+        cycleTokens: 0,
+        cycleUsd: 0,
+        coveredMembers: 0,
+        memberCount: members.length,
+        missingMembers: members.map((m) => m.name),
+        reconciliationStatus: "unconfigured",
+        usdPerPct: null,
+        impliedTotalPoolUsd: null,
+        tokensPerPct: null,
+        impliedTotalPoolTokens: null,
         memberShares: [],
       })),
     };
@@ -576,10 +671,12 @@ export function buildSharedQuotaOverview(params: {
       latestObserved = latestObserved === null ? observedAt : Math.max(latestObserved, observedAt);
     }
 
+    const consumedPct =
+      remainingPct !== null ? round1(Math.max(0, 100 - remainingPct)) : null;
     const dropPct =
       remainingPct !== null ? round1(Math.max(0, startPct - remainingPct)) : null;
 
-    // Cycle start floored to natural hour bucket
+    // Official reset window start: [resetAt - windowMs, now]
     const cycleAnchor = resetAt && resetAt > now ? resetAt : observedAt ?? now;
     const cycleStartHourMs = Math.floor((cycleAnchor - windowMs) / HOUR_MS) * HOUR_MS;
 
@@ -616,6 +713,46 @@ export function buildSharedQuotaOverview(params: {
       totalFamilyUsd += usd;
     }
 
+    // Coverage check: has every active family member synced up to `observedAt` (within 2m clock skew grace)?
+    const targetSyncMs = (observedAt ?? now) - 120_000;
+    const missingMembers: string[] = [];
+    let coveredMembers = 0;
+    for (const m of members) {
+      const cov = Number(m.last_coverage_at ?? m.last_seen_at ?? 0) || 0;
+      if (cov > 0 && cov >= targetSyncMs) {
+        coveredMembers += 1;
+      } else {
+        missingMembers.push(m.name);
+      }
+    }
+
+    let reconciliationStatus: PoolReconciliationStatus;
+    if (remainingPct === null || consumedPct === null) {
+      reconciliationStatus = "unconfigured";
+    } else if (consumedPct <= 0.1) {
+      reconciliationStatus = "idle";
+    } else if (totalFamilyTokens === 0 && totalFamilyUsd === 0) {
+      // Official quota dropped, yet ZERO tokens were reported by any member in this family pool!
+      reconciliationStatus = "unattributed";
+    } else if (coveredMembers < members.length) {
+      reconciliationStatus = "pending_sync";
+    } else {
+      reconciliationStatus = "reconciled";
+    }
+
+    // Implied 100% total pool capacity when official consumedPct >= 0.5% and usage > 0
+    let usdPerPct: number | null = null;
+    let impliedTotalPoolUsd: number | null = null;
+    let tokensPerPct: number | null = null;
+    let impliedTotalPoolTokens: number | null = null;
+    if (consumedPct !== null && consumedPct >= 0.5 && totalFamilyUsd > 0) {
+      usdPerPct = round4(totalFamilyUsd / consumedPct);
+      impliedTotalPoolUsd = round2(usdPerPct * 100);
+      tokensPerPct = Math.round(totalFamilyTokens / consumedPct);
+      impliedTotalPoolTokens = Math.round(tokensPerPct * 100);
+    }
+
+    const effectiveDrop = consumedPct ?? dropPct ?? 0;
     const memberShares: SharedPoolMemberShare[] = [];
     for (const m of members) {
       const u = perMember.get(m.id) ?? { tokens: 0, usd: 0 };
@@ -627,19 +764,17 @@ export function buildSharedQuotaOverview(params: {
             : 0;
       const usageSharePct = round1(ratio * 100);
       const attributedDropPct =
-        dropPct !== null && dropPct > 0 ? round1(dropPct * ratio) : 0;
+        effectiveDrop > 0 ? round1(effectiveDrop * ratio) : 0;
 
-      if (u.tokens > 0 || u.usd > 0 || members.length <= 6) {
-        memberShares.push({
-          memberId: m.id,
-          memberName: m.name,
-          color: m.color,
-          tokens: u.tokens,
-          estUsd: round4(u.usd),
-          usageSharePct,
-          attributedDropPct,
-        });
-      }
+      memberShares.push({
+        memberId: m.id,
+        memberName: m.name,
+        color: m.color,
+        tokens: u.tokens,
+        estUsd: round4(u.usd),
+        usageSharePct,
+        attributedDropPct,
+      });
     }
     memberShares.sort((a, b) => b.estUsd - a.estUsd || b.tokens - a.tokens);
 
@@ -649,19 +784,54 @@ export function buildSharedQuotaOverview(params: {
       family: spec.family,
       window: spec.window,
       remainingPct,
+      consumedPct,
       previousPct,
-      dropPct,
+      dropPct: effectiveDrop,
       resetAt: resetAt && resetAt > now ? resetAt : null,
       observedAt,
+      cycleTokens: totalFamilyTokens,
+      cycleUsd: round4(totalFamilyUsd),
+      coveredMembers,
+      memberCount: members.length,
+      missingMembers,
+      reconciliationStatus,
+      usdPerPct,
+      impliedTotalPoolUsd,
+      tokensPerPct,
+      impliedTotalPoolTokens,
       memberShares,
     });
   }
 
   const configured = pools.some((p) => p.remainingPct !== null);
+  const weeklyPools = pools.filter((p) => p.window === "weekly" && p.remainingPct !== null);
+  const evalPools = weeklyPools.length > 0 ? weeklyPools : pools.filter((p) => p.remainingPct !== null);
+
+  let overallStatus: PoolReconciliationStatus = "unconfigured";
+  let overallCovered = 0;
+  let overallMissing: string[] = members.map((m) => m.name);
+
+  if (evalPools.length > 0) {
+    const worst =
+      evalPools.find((p) => p.reconciliationStatus === "unattributed") ||
+      evalPools.find((p) => p.reconciliationStatus === "pending_sync") ||
+      evalPools.find((p) => p.reconciliationStatus === "reconciled") ||
+      evalPools[0]!;
+    overallStatus = worst.reconciliationStatus;
+    overallCovered = worst.coveredMembers;
+    overallMissing = worst.missingMembers;
+  }
+
   return {
     configured,
     planTier,
     observedAt: latestObserved,
+    contributorCount: validSnapshots.length,
+    latestContributorName,
+    reconciliationStatus: overallStatus,
+    coveredMembers: overallCovered,
+    memberCount: members.length,
+    missingMembers: overallMissing,
     pools,
   };
 }

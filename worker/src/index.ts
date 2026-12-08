@@ -494,9 +494,19 @@ app.post("/api/sync", async (c) => {
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
       `UPDATE members
-       SET last_seen_at = ?, last_client_version = COALESCE(?, last_client_version), last_account_status = ?
+       SET last_seen_at = ?,
+           last_coverage_at = CASE WHEN ? = 0 THEN ? ELSE last_coverage_at END,
+           last_client_version = COALESCE(?, last_client_version),
+           last_account_status = ?
        WHERE id = ?`,
-    ).bind(now, clientVersion, accountStatus, member.id),
+    ).bind(
+      now,
+      pausedByAccountMismatch ? 1 : 0,
+      now,
+      clientVersion,
+      accountStatus,
+      member.id,
+    ),
     c.env.DB.prepare(
       `INSERT INTO member_devices (member_id, device_id, platform, client_version, first_seen_at, last_seen_at)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -676,6 +686,14 @@ app.post("/api/admin/members", async (c) => {
   }
 
   const role = body.role === "admin" ? "admin" : "member";
+  const rawQuotaPct =
+    body.quotaPct !== undefined && body.quotaPct !== null && body.quotaPct !== ""
+      ? Number(body.quotaPct)
+      : NaN;
+  const quotaPct =
+    Number.isFinite(rawQuotaPct) && rawQuotaPct > 0
+      ? Math.round(Math.min(100, Math.max(1, rawQuotaPct)) * 10) / 10
+      : null;
 
   let expectedEmailHash = normalizeSha256Hex(body.expectedEmailHash);
   let emailHint =
@@ -697,8 +715,8 @@ app.post("/api/admin/members", async (c) => {
 
   await c.env.DB.prepare(
     `INSERT INTO members (
-      id, name, role, color, token_hash, expected_email_hash, email_hint, active, created_at, last_account_status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      id, name, role, color, token_hash, expected_email_hash, email_hint, quota_pct, active, created_at, last_account_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
   )
     .bind(
       id,
@@ -708,6 +726,7 @@ app.post("/api/admin/members", async (c) => {
       tokenHash,
       expectedEmailHash,
       emailHint,
+      quotaPct,
       now,
       expectedEmailHash ? "unknown" : "unbound",
     )

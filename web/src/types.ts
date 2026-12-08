@@ -39,16 +39,34 @@ export interface SharedPoolMemberShare {
   attributedDropPct: number;
 }
 
+export type PoolReconciliationStatus =
+  | "unconfigured"
+  | "idle"
+  | "reconciled"
+  | "pending_sync"
+  | "unattributed";
+
 export interface SharedPoolStatus {
   pool: "gemini-5h" | "gemini-weekly" | "3p-5h" | "3p-weekly";
   label: string;
   family: "gemini" | "thirdParty";
   window: "5h" | "weekly";
   remainingPct: number | null;
+  consumedPct: number | null;
   previousPct: number | null;
   dropPct: number | null;
   resetAt: number | null;
   observedAt: number | null;
+  cycleTokens: number;
+  cycleUsd: number;
+  coveredMembers: number;
+  memberCount: number;
+  missingMembers: string[];
+  reconciliationStatus: PoolReconciliationStatus;
+  usdPerPct: number | null;
+  impliedTotalPoolUsd: number | null;
+  tokensPerPct: number | null;
+  impliedTotalPoolTokens: number | null;
   memberShares: SharedPoolMemberShare[];
 }
 
@@ -56,6 +74,12 @@ export interface SharedQuotaOverview {
   configured: boolean;
   planTier: string;
   observedAt: number | null;
+  contributorCount: number;
+  latestContributorName: string;
+  reconciliationStatus: PoolReconciliationStatus;
+  coveredMembers: number;
+  memberCount: number;
+  missingMembers: string[];
   pools: SharedPoolStatus[];
 }
 
@@ -97,7 +121,9 @@ export interface BoardMemberSummary {
   estUsd: number;
   sharePct: number;
   allocatedPct: number;
+  isCustomQuota: boolean;
   weeklyPoolDropSharePct: number;
+  personalQuotaUsedPct: number;
   topModel: { label: string; sharePct: number } | null;
   devices: MemberDeviceSummary[];
   models: Array<{

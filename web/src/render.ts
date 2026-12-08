@@ -235,17 +235,20 @@ function renderExpandedMemberDetail(
   now: number,
   zh: boolean,
 ): string {
-  // Col 1: 4 shared pools attribution + Token KV grid
+  // Col 1: 4 shared pools attribution + reconciliation + Token KV grid
   const poolRows = board.sharedQuota.pools
     .map((p) => {
       const sh = p.memberShares.find((s) => s.memberId === m.id);
       const uPct = sh?.usageSharePct ?? 0;
       const dPct = sh?.attributedDropPct ?? 0;
+      const capHint = p.impliedTotalPoolUsd
+        ? ` · 100%≈${formatUsd(p.impliedTotalPoolUsd)}`
+        : "";
       return `
         <div style="margin-bottom:4px">
           <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px">
-            <span style="color:var(--body)">${escapeHtml(p.label)}</span>
-            <span class="mono" style="color:var(--ink)">${dPct > 0 ? `-${dPct.toFixed(1)}%` : "0%"} <span style="color:var(--muted)">(${zh ? "同池占比" : "pool"} ${uPct.toFixed(1)}%)</span></span>
+            <span style="color:var(--body)">${escapeHtml(p.label)} <span class="mono" style="font-size:10px;color:var(--muted)">${escapeHtml(capHint)}</span></span>
+            <span class="mono" style="color:var(--ink)">${dPct > 0 ? `-${dPct.toFixed(1)}%` : "0%"} <span style="color:var(--muted)">(${zh ? "同池" : "pool"} ${uPct.toFixed(1)}%)</span></span>
           </div>
           <div class="meter-track" style="height:4px">
             <div class="meter-fill ok" style="width:${Math.min(100, uPct)}%;background:${escapeHtml(m.color)}"></div>
@@ -464,12 +467,16 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
           </select>
         </div>
         <div class="field">
+          <label>${zh ? "约定周限额比例 %（留空自动均分）" : "Allocated Weekly Share % (blank = auto equal)"}</label>
+          <input type="number" name="quotaPct" min="1" max="100" step="0.5" placeholder="${zh ? "例如：25" : "e.g. 25"}" />
+        </div>
+        <div class="field">
           <label>${zh ? "顺便开通网页登录用户名（可选）" : "Web Username (optional)"}</label>
           <input type="text" name="webUsername" maxlength="32" placeholder="${zh ? "留空则仅用 CLI open 登录" : "optional"}" />
         </div>
-        <div class="field span-2">
-          <label>${zh ? "网页登录初始密码（填写了网页用户名时必填，≥8位）" : "Initial Web Password (>= 8 chars if username set)"}</label>
-          <input type="password" name="webPassword" minlength="8" maxlength="128" placeholder="${zh ? "至少 8 位字符" : "At least 8 characters"}" />
+        <div class="field">
+          <label>${zh ? "网页登录初始密码（≥8位）" : "Initial Web Password (>= 8 chars)"}</label>
+          <input type="password" name="webPassword" minlength="8" maxlength="128" placeholder="${zh ? "填写了网页用户名时必填" : "Required if username set"}" />
         </div>
         <div class="field span-2">
           <button type="submit" class="btn btn-primary" style="height:34px">${zh ? "+ 创建成员并生成一键入组命令" : "+ Create Member & Generate Invite"}</button>
@@ -796,20 +803,46 @@ export function renderApp(state: UiState): string {
     resetHints.push(`${zh ? "周" : "Wk"} ${formatShortCd(gw.resetAt, now)} (${formatResetClockHint(gw.resetAt, true)})`);
   }
 
-  // Overall quota status badge for KPI Card 3
-  const minPoolPct = board.sharedQuota.pools.reduce<number | null>((acc, p) => {
-    if (p.remainingPct === null) return acc;
-    return acc === null ? p.remainingPct : Math.min(acc, p.remainingPct);
-  }, null);
+  // Overall quota & reconciliation status for KPI Card 3 ("是不是都统计到位了")
+  const sq = board.sharedQuota;
+  const activeImpliedPool =
+    [gw, tpw].find((p) => p?.impliedTotalPoolUsd !== null && (p?.impliedTotalPoolUsd ?? 0) > 0) ||
+    [g5, tp5].find((p) => p?.impliedTotalPoolUsd !== null && (p?.impliedTotalPoolUsd ?? 0) > 0);
 
-  const statusBadge =
-    minPoolPct === null
-      ? `<span class="ntag ntag-gray">${zh ? "等待额度上报" : "Pending Quota"}</span>`
-      : minPoolPct <= 10
-        ? `<span class="ntag ntag-over">${zh ? "额度吃紧" : "Quota Critical"}</span>`
-        : minPoolPct <= 25
-          ? `<span class="ntag ntag-warn">${zh ? "余量偏低" : "Low Margin"}</span>`
-          : `<span class="ntag ntag-good">${zh ? "份额均衡" : "Balanced"}</span>`;
+  let statusBadge = "";
+  let reconciliationSub = "";
+
+  if (!sq.configured) {
+    statusBadge = `<span class="ntag ntag-gray">${zh ? "待采集总周限额" : "Awaiting Quota Sync"}</span>`;
+    reconciliationSub = zh
+      ? "任一成员执行 agy-board sync 即自动读取官方总周限额"
+      : "Run agy-board sync on any member machine to read official limits";
+  } else if (sq.reconciliationStatus === "unattributed") {
+    statusBadge = `<span class="ntag ntag-over">${zh ? "⚠️ 掉点未归因" : "Unattributed Drop"}</span>`;
+    reconciliationSub = zh
+      ? "官方周限额已有消耗，但未收到同模型池本地会话（请检查漏装客户端的设备）"
+      : "Official pool dropped with 0 reported tokens; check for unsynced devices";
+  } else if (sq.reconciliationStatus === "pending_sync") {
+    const missingNames = sq.missingMembers.slice(0, 2).join("、");
+    statusBadge = `<span class="ntag ntag-warn">${zh ? `⏳ 待核对 (${sq.coveredMembers}/${sq.memberCount} 已对齐)` : `Pending (${sq.coveredMembers}/${sq.memberCount})`}</span>`;
+    reconciliationSub = zh
+      ? `等待 ${missingNames || "离线成员"} 同步至额度采样点后完成 100% 核对`
+      : `Waiting for ${missingNames || "members"} to sync up to quota timestamp`;
+  } else if (sq.reconciliationStatus === "idle") {
+    statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 满额未消耗 (100%)" : "✓ Full (100%)"}</span>`;
+    reconciliationSub = zh
+      ? `本轮官方周限额尚未掉点（在线 ${board.summary.onlineCount}/${board.summary.memberCount}）`
+      : "0% official pool drop in current cycle";
+  } else {
+    statusBadge = `<span class="ntag ntag-good">${zh ? `✓ 全员统计到位 (${sq.coveredMembers}/${sq.memberCount})` : `✓ Reconciled (${sq.coveredMembers}/${sq.memberCount})`}</span>`;
+    reconciliationSub = activeImpliedPool?.impliedTotalPoolUsd
+      ? zh
+        ? `反推 ${activeImpliedPool.label} 100% 总池 ≈ ${formatUsd(activeImpliedPool.impliedTotalPoolUsd)} ($${(activeImpliedPool.usdPerPct ?? 0).toFixed(2)}/1%)`
+        : `Implied 100% ${activeImpliedPool.label} ≈ ${formatUsd(activeImpliedPool.impliedTotalPoolUsd)}`
+      : zh
+        ? "全员同步水位已覆盖官方额度采样点，账实对齐"
+        : "All members synced past quota observation timestamp";
+  }
 
   // Sort members according to active column
   const sortedMembers = [...board.members].sort((a, b) => {
@@ -866,14 +899,11 @@ export function renderApp(state: UiState): string {
                   const expanded = state.expandedMembers.has(m.id);
                   const isMe = board.viewer.memberId === m.id;
                   const primaryDev = m.devices[0];
-                  const progressRatio =
-                    m.allocatedPct > 0
-                      ? Math.min(100, (m.sharePct / m.allocatedPct) * 100)
-                      : m.sharePct;
+                  const progressRatio = Math.min(100, m.personalQuotaUsedPct);
                   const meterTone =
-                    m.sharePct > m.allocatedPct * 1.25
+                    m.personalQuotaUsedPct >= 100
                       ? "over"
-                      : m.sharePct > m.allocatedPct * 0.95
+                      : m.personalQuotaUsedPct >= 80
                         ? "warn"
                         : "ok";
 
@@ -926,8 +956,8 @@ export function renderApp(state: UiState): string {
                       <td>
                         <div class="meter-box">
                           <div class="meter-top">
-                            <span class="mono" style="font-weight:600">${zh ? "周分摊" : "Wk drop"} ${m.weeklyPoolDropSharePct > 0 ? `-${m.weeklyPoolDropSharePct.toFixed(1)}%` : "0%"}</span>
-                            <span style="color:var(--muted);font-size:11px">${zh ? "均分" : "Share"} ${m.allocatedPct.toFixed(0)}%</span>
+                            <span class="mono" style="font-weight:600">${zh ? "估算" : "Used"} ${m.personalQuotaUsedPct.toFixed(1)}%</span>
+                            <span style="color:var(--muted);font-size:11px">${zh ? "限额" : "Cap"} ${m.allocatedPct.toFixed(0)}%${m.isCustomQuota ? (zh ? " (指定)" : " (pin)") : ""}</span>
                           </div>
                           <div class="meter-track">
                             <div class="meter-fill ${meterTone}" style="width:${progressRatio.toFixed(1)}%"></div>
@@ -936,6 +966,7 @@ export function renderApp(state: UiState): string {
                       </td>
                       <td class="r">
                         <div class="spend-cell">${m.sharePct.toFixed(1)}%</div>
+                        ${sq.configured ? `<div class="sub-cell mono">${zh ? "占周池" : "Wk pool"} ${m.weeklyPoolDropSharePct.toFixed(1)}%</div>` : ""}
                         <div class="sub-cell mono">${zh ? "参考" : "Est."} ${formatUsd(m.estUsd)}</div>
                       </td>
                       <td class="r">
@@ -1088,8 +1119,29 @@ export function renderApp(state: UiState): string {
               </div>
             </div>
             <div class="kpi-sub" style="display:flex;justify-content:space-between;gap:8px">
-              <span class="mono">${escapeHtml(s.consensusAccountLabel || (zh ? "无主号单调共识" : "Masterless consensus"))}</span>
-              <span style="color:${quotaStale ? "var(--warn)" : "var(--muted)"}">${quotaStale ? (zh ? "缓存偏旧 · 待后台刷新" : "Stale · awaiting sync") : zh ? "±10m 周期自动对齐" : "±10m cycle aligned"}</span>
+              <span class="mono">${escapeHtml(
+                s.consensusAccountLabel ||
+                  (sq.latestContributorName
+                    ? zh
+                      ? `由 ${sq.latestContributorName} 同步 (${sq.contributorCount} 人校验)`
+                      : `Synced by ${sq.latestContributorName}`
+                    : zh
+                      ? "待成员同步 agy usage"
+                      : "Pending agy usage sync"),
+              )}</span>
+              <span style="color:${quotaStale ? "var(--warn)" : "var(--muted)"}">${
+                !sq.configured
+                  ? zh
+                    ? "未采集"
+                    : "Unconfigured"
+                  : quotaStale
+                    ? zh
+                      ? "缓存偏旧 · 待后台刷新"
+                      : "Stale · awaiting sync"
+                    : zh
+                      ? `总周池已用 ${(gw?.consumedPct ?? 0).toFixed(1)}%`
+                      : `Wk used ${(gw?.consumedPct ?? 0).toFixed(1)}%`
+              }</span>
             </div>
           </div>
 
@@ -1104,11 +1156,11 @@ export function renderApp(state: UiState): string {
 
           <div class="kpi-card">
             <div class="kpi-head">
-              <span>${zh ? "配额状态" : "Quota Health"}</span>
+              <span>${zh ? "总周限额对账状态" : "Quota Reconciliation"}</span>
               <span class="mono">${zh ? "在线" : "Online"} ${s.onlineCount}/${s.memberCount} (${s.maxMembers})</span>
             </div>
             <div>${statusBadge}</div>
-            <div class="kpi-sub">${zh ? "按同模型池上报用量与掉点估算个人份额" : "Proportional attribution by same-family pool drop"}</div>
+            <div class="kpi-sub">${escapeHtml(reconciliationSub)}</div>
           </div>
 
           <div class="kpi-card">
