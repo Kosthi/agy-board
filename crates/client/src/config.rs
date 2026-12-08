@@ -140,15 +140,19 @@ pub fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Option<T> {
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    write_bytes_atomic(path, &bytes)
+    write_bytes_atomic_inner(path, &bytes, true)
 }
 
 pub fn write_json_compact_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    write_bytes_atomic(path, &bytes)
+    write_bytes_atomic_inner(path, &bytes, false)
 }
 
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_atomic_inner(path, bytes, true)
+}
+
+fn write_bytes_atomic_inner(path: &Path, bytes: &[u8], fsync: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
         #[cfg(unix)]
@@ -168,7 +172,9 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         file.write_all(bytes)
             .map_err(|e| format!("写入失败 {}: {e}", tmp_path.display()))?;
-        let _ = file.sync_all();
+        if fsync {
+            let _ = file.sync_all();
+        }
     }
     fs::rename(&tmp_path, path).or_else(|_| {
         let res = fs::write(path, bytes).map_err(|e| format!("无法写入 {}: {e}", path.display()));

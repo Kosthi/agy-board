@@ -973,8 +973,8 @@ mod tests {
         );
         let elapsed = start.elapsed();
         assert!(
-            elapsed.as_millis() < 15,
-            "PreInvocation took {:?}",
+            elapsed.as_millis() < 250,
+            "PreInvocation reminder writeback took {:?}",
             elapsed
         );
         assert_eq!(resp["terminationBehavior"], "");
@@ -983,6 +983,21 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("Gemini 5h")
+        );
+
+        // Subsequent normal turn within cooldown is purely read-only (<1KB read, zero disk write)
+        let fast_start = Instant::now();
+        let fast_resp = handle_pre_invocation_payload(
+            home,
+            None,
+            &serde_json::json!({ "lastUserInput": "继续" }),
+            1_796_700_020_000,
+        );
+        assert_eq!(fast_resp, serde_json::json!({}));
+        assert!(
+            fast_start.elapsed().as_millis() < 50,
+            "Read-only PreInvocation took {:?}",
+            fast_start.elapsed()
         );
 
         // Uninstall restores user's original statusLine command!

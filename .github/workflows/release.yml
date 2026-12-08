@@ -136,3 +136,42 @@ jobs:
         with:
           files: release-assets/*
           generate_release_notes: true
+          body: |
+            ### 📦 `agy-board` 单二进制客户端下载与安装
+
+            **macOS (Apple Silicon M1/M2/M3/M4)**
+            ```bash
+            mkdir -p ~/.local/bin
+            curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/agy-board-darwin-arm64" -o ~/.local/bin/agy-board
+            chmod +x ~/.local/bin/agy-board
+            ```
+
+            **macOS (Intel x64)**
+            ```bash
+            mkdir -p ~/.local/bin
+            curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/agy-board-darwin-x64" -o ~/.local/bin/agy-board
+            chmod +x ~/.local/bin/agy-board
+            ```
+
+            **Linux (x86_64 静态编译 musl · 零依赖)**
+            ```bash
+            mkdir -p ~/.local/bin
+            curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/agy-board-linux-x64-musl" -o ~/.local/bin/agy-board
+            chmod +x ~/.local/bin/agy-board
+            ```
+
+            **Linux (ARM64)**
+            ```bash
+            mkdir -p ~/.local/bin
+            curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/agy-board-linux-arm64" -o ~/.local/bin/agy-board
+            chmod +x ~/.local/bin/agy-board
+            ```
+
+            **Windows (x64 PowerShell)**
+            下载下方 `agy-board-windows-x64.exe` 重命名为 `agy-board.exe` 放入 PATH 目录即可。
+
+            ---
+            安装后直接运行管理员发来的入组命令：
+            ```bash
+            agy-board join "agyboard://join?d=..."
+            ```
