@@ -1,5 +1,7 @@
 # agy-board — Antigravity 家庭组共享额度透明记账与对账看板
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Kosthi/agy-board)
+
 `agy-board` 是一个**100% 符合 Google ToS、极致低开销**的 Google 家庭组（最多 6 人）Antigravity 共享额度记账与透明对账系统，采用 **零异步运行时 Rust 单二进制客户端 + Cloudflare Workers / D1 无服务后端 + 现代响应式 Web 看板** 架构。
 
 ---
@@ -54,33 +56,31 @@ agy-board/
 
 ## 🚀 部署指南（Cloudflare Workers + D1）
 
-### 1. 安装依赖与构建前端静态资源
+### 方式一：浏览器一键部署（推荐 · 零命令行）
+
+直接点击下方按钮：
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Kosthi/agy-board)
+
+1. 授权连接 GitHub（Cloudflare 会自动 Fork / 克隆仓库，**自动创建并绑定 `agy-board-db` D1 数据库**，并自动执行 `npm run build` 打包前端看板）。
+2. 部署完成后直接打开生成的 `https://agy-board.<你的子域>.workers.dev` 网址：
+   - Worker 首次访问会自动初始化 D1 数据表；
+   - 若未设置 `ADMIN_KEY`，空看板会自动进入 **「首次启动初始化」** 模式——直接在网页填写你的昵称和家庭组 Gmail（角色默认 `admin`），创建后即自动获得管理员会话并生成一键入组命令 `agy-board join "agyboard://join?d=..."`！（后续也可随时在 Cloudflare Worker 控制台 **Settings -> Variables and Secrets** 中补充 `ADMIN_KEY` Secret）。
+
+### 方式二：本地 Wrangler CLI 一键部署
+
+Wrangler v4 已支持自动创建并绑定 D1 数据库，甚至无需手填 `database_id`：
 
 ```bash
 npm install
-npm run build
-```
+npx wrangler login
 
-### 2. 创建 Cloudflare D1 数据库并应用迁移
-
-```bash
-npx wrangler d1 create agy-board-db
-```
-
-将输出的 `database_id` 填入 `wrangler.jsonc` 的 `d1_databases[0].database_id`，随后执行迁移并配置管理员密钥：
-
-```bash
-# 应用远端 D1 表结构
-npx wrangler d1 migrations apply agy-board-db --remote
-
-# 设置管理员密钥（用于 Web 管理后台与 CLI 创建邀请码）
+# 可选：设置管理员密钥（不设也可通过网页首次打开初始化首位 admin 成员）
 npx wrangler secret put ADMIN_KEY
 
-# 一键部署 Worker API 与前端看板静态资源
+# 自动构建前端静态资源、自动配置 D1 并一键发布
 npm run deploy
 ```
-
-> **提示**：若未配置 `ADMIN_KEY` Secret，首次打开全新部署的空看板时将自动进入「首次启动初始化」模式，可直接创建首位 `admin` 角色成员。
 
 ---
 

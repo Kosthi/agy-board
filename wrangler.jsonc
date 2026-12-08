@@ -1,9 +1,12 @@
 {
-  // Cloudflare Workers + D1 + Static Assets 配置
+  // Cloudflare Workers + D1 + Static Assets 配置（原生支持 Deploy to Cloudflare 一键自动创建 D1 与构建前端）
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "agy-board",
   "main": "worker/src/index.ts",
   "compatibility_date": "2025-02-14",
+  "build": {
+    "command": "npm run build"
+  },
   "assets": {
     "directory": "./web/dist",
     "binding": "ASSETS",
@@ -17,7 +20,6 @@
     {
       "binding": "DB",
       "database_name": "agy-board-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
     }
   ],
