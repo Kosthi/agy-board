@@ -103,6 +103,27 @@ export function lookupRate(model: string): RateEntry {
   return FALLBACK_RATE;
 }
 
+export function estimateCacheSavedUsd(
+  model: string,
+  cacheReadTokens: number,
+): number {
+  const cached = Math.max(0, cacheReadTokens);
+  if (!cached) return 0;
+  const r = lookupRate(model);
+  const delta = Math.max(0, r.inputPerM - r.cacheReadPerM);
+  return Math.round(((cached * delta) / 1_000_000) * 10_000) / 10_000;
+}
+
+export function formatModelDisplayLabel(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed) return "Unknown Model";
+  const r = lookupRate(trimmed);
+  if (r.id !== "unknown-fallback") {
+    return r.label;
+  }
+  return trimmed;
+}
+
 export function estimateUsageUsd(
   model: string,
   inputTokens: number,

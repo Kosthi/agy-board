@@ -1,5 +1,9 @@
 export type BoardPeriod = "today" | "7d" | "30d";
+export type SourceFilter = "all" | "desktop" | "cli";
 export type TrendGranularity = "hourly" | "daily" | "weekly";
+export type SortField = "share" | "tokens" | "drop";
+export type AdminTab = "members" | "web-users" | "password" | "settings";
+export type GuideOsTab = "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64" | "win-x64";
 
 export interface AuthStatusPayload {
   ok: boolean;
@@ -55,6 +59,21 @@ export interface SharedQuotaOverview {
   pools: SharedPoolStatus[];
 }
 
+export interface MemberDeviceSummary {
+  tag: string;
+  platform: string;
+  clientVersion: string;
+  lastSeenAt: number;
+}
+
+export interface MemberDailyBar {
+  dayMs: number;
+  label: string;
+  tokens: number;
+  estUsd: number;
+  steps: number;
+}
+
 export interface BoardMemberSummary {
   id: string;
   name: string;
@@ -71,9 +90,31 @@ export interface BoardMemberSummary {
   cacheReadTokens: number;
   thinkingTokens: number;
   totalTokens: number;
+  cacheHitPct: number;
+  desktopPct: number;
+  cliPct: number;
   steps: number;
   estUsd: number;
   sharePct: number;
+  allocatedPct: number;
+  weeklyPoolDropSharePct: number;
+  topModel: { label: string; sharePct: number } | null;
+  devices: MemberDeviceSummary[];
+  models: Array<{
+    label: string;
+    family: "gemini" | "thirdParty";
+    tokens: number;
+    steps: number;
+    estUsd: number;
+    sharePct: number;
+  }>;
+  daily7d: MemberDailyBar[];
+}
+
+export interface TrendMemberSlice {
+  memberId: string;
+  tokens: number;
+  estUsd: number;
 }
 
 export interface TrendPoint {
@@ -83,21 +124,26 @@ export interface TrendPoint {
   estUsd: number;
   geminiTokens: number;
   thirdPartyTokens: number;
+  byMember: TrendMemberSlice[];
 }
 
 export interface ModelBreakdownItem {
   model: string;
+  label: string;
   family: "gemini" | "thirdParty";
   tokens: number;
   steps: number;
   estUsd: number;
   sharePct: number;
+  rateLabel: string;
 }
 
 export interface BoardPayload {
   ok: boolean;
   boardTitle: string;
+  serverVersion: string;
   period: BoardPeriod;
+  sourceFilter: SourceFilter;
   generatedAt: number;
   viewer: {
     authenticated: boolean;
@@ -109,9 +155,19 @@ export interface BoardPayload {
   summary: {
     memberCount: number;
     onlineCount: number;
+    maxMembers: number;
     totalTokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    thinkingTokens: number;
+    cacheHitPct: number;
+    cacheSavedUsd: number;
+    desktopPct: number;
+    cliPct: number;
     totalSteps: number;
     totalUsd: number;
+    consensusAccountLabel: string;
   };
   sharedQuota: SharedQuotaOverview;
   members: BoardMemberSummary[];

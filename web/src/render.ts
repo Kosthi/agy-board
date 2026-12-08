@@ -1,30 +1,54 @@
 import type { ThemeMode } from "./theme";
 import type {
+  AdminTab,
   AuthStatusPayload,
+  BoardMemberSummary,
   BoardPayload,
   BoardPeriod,
   CreateMemberResponse,
+  GuideOsTab,
   SharedPoolStatus,
+  SortField,
+  SourceFilter,
   TrendGranularity,
   TrendPoint,
   WebUserSummary,
 } from "./types";
+
+export type LangMode = "zh" | "en";
 
 export interface UiState {
   authStatus: AuthStatusPayload | null;
   board: BoardPayload | null;
   webUsers: WebUserSummary[];
   period: BoardPeriod;
+  sourceFilter: SourceFilter;
   trendGranularity: TrendGranularity;
-  trendMetric: "tokens" | "usd";
+  sortBy: SortField;
+  expandedMembers: Set<string>;
+  refreshSec: number;
+  lastSyncedClock: string;
+  hoveredTrendText: string;
+  lang: LangMode;
   theme: ThemeMode;
   loading: boolean;
   error: string | null;
   useAdminKeyLogin: boolean;
-  showPasswordModal: boolean;
+  showManageModal: boolean;
+  adminTab: AdminTab;
+  showGuideModal: boolean;
+  guideOs: GuideOsTab;
   latestInvite: CreateMemberResponse | null;
   toast: string | null;
 }
+
+const BRAND_MARK_SVG = `<svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7.5" fill="#26251e" stroke="#454339" stroke-width="1.5"/><path d="M9.2 22.8L16 8.2L22.8 22.8" stroke="#f7f7f4" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="20.4" r="2.7" fill="#f54e00"/></svg>`;
+
+const REFRESH_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2v2.6h-2.6"/></svg>`;
+
+const GITHUB_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0.2a7.8 7.8 0 0 0-2.47 15.2c.39.07.53-.17.53-.38v-1.33c-2.17.47-2.63-1.05-2.63-1.05-.35-.9-.87-1.14-.87-1.14-.71-.49.05-.48.05-.48.79.06 1.2.81 1.2.81.7 1.2 1.83.85 2.28.65.07-.51.27-.85.5-1.05-1.73-.2-3.55-.87-3.55-3.85 0-.85.3-1.55.8-2.1-.08-.2-.35-.99.08-2.07 0 0 .65-.21 2.15.8a7.44 7.44 0 0 1 3.92 0c1.5-1.01 2.15-.8 2.15-.8.43 1.08.16 1.87.08 2.07.5.55.8 1.25.8 2.1 0 2.99-1.82 3.65-3.56 3.85.28.24.53.72.53 1.45v2.15c0 .21.14.46.54.38A7.8 7.8 0 0 0 8 0.2Z"/></svg>`;
+
+const MODEL_COLORS = ["#f54e00", "#1f8a65", "#3b82f6", "#8b5cf6", "#c08532", "#cf2d56"];
 
 export function escapeHtml(raw: unknown): string {
   return String(raw ?? "")
@@ -36,93 +60,619 @@ export function escapeHtml(raw: unknown): string {
 }
 
 export function formatTokens(n: number): string {
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(Math.round(n));
+  const v = Number(n) || 0;
+  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(Math.round(v));
 }
 
 export function formatUsd(n: number): string {
   return `$${(Number(n) || 0).toFixed(2)}`;
 }
 
-export function formatCountdown(resetAt: number | null, now: number): string {
-  if (!resetAt || resetAt <= now) return "窗口待激活 / 满额";
+export function formatShortCd(resetAt: number | null, now: number): string {
+  if (!resetAt || resetAt <= now) return "";
   const mins = Math.ceil((resetAt - now) / 60_000);
-  if (mins < 60) return `${mins} 分钟后重置`;
+  if (mins < 60) return `${mins}m`;
   const h = Math.floor(mins / 60);
   const m = mins % 60;
-  if (h < 24) return m > 0 ? `${h} 小时 ${m} 分后重置` : `${h} 小时后重置`;
+  if (h < 24) return m > 0 ? `${h}h${m}m` : `${h}h`;
   const d = Math.floor(h / 24);
   const rh = h % 24;
-  return rh > 0 ? `${d} 天 ${rh} 小时后重置` : `${d} 天后重置`;
+  return rh > 0 ? `${d}d${rh}h` : `${d}d`;
 }
 
-export function formatRelativeAgo(ts: number | null, now: number): string {
-  if (!ts) return "从未同步";
+function formatResetClockHint(resetAt: number | null, includeDate: boolean): string {
+  if (!resetAt) return "";
+  const d = new Date(resetAt);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  if (!includeDate) return `${hh}:${mm}`;
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const da = String(d.getDate()).padStart(2, "0");
+  return `${mo}/${da} ${hh}:${mm}`;
+}
+
+export function formatRelativeAgo(ts: number | null, now: number, lang: LangMode): string {
+  if (!ts) return lang === "en" ? "never" : "从未同步";
   const sec = Math.max(0, Math.floor((now - ts) / 1000));
-  if (sec < 60) return "刚刚";
+  if (sec < 60) return lang === "en" ? "just now" : "刚刚";
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分钟前`;
+  if (min < 60) return lang === "en" ? `${min}m ago` : `${min} 分钟前`;
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr} 小时前`;
-  return `${Math.floor(hr / 24)} 天前`;
+  if (hr < 24) return lang === "en" ? `${hr}h ago` : `${hr} 小时前`;
+  const day = Math.floor(hr / 24);
+  return lang === "en" ? `${day}d ago` : `${day} 天前`;
+}
+
+function quotaTone(pct: number | null): "ok" | "warn" | "over" {
+  if (pct === null) return "ok";
+  if (pct <= 10) return "over";
+  if (pct <= 25) return "warn";
+  return "ok";
+}
+
+function renderQuotaMiniCell(
+  prefix: string,
+  pool: SharedPoolStatus | undefined,
+  now: number,
+): string {
+  const pct = pool?.remainingPct ?? null;
+  const cd = formatShortCd(pool?.resetAt ?? null, now);
+  const tone = quotaTone(pct);
+  const pctStr = pct !== null ? `${Math.round(pct)}%` : "—";
+  const widthPct = pct !== null ? Math.max(2, Math.min(100, pct)) : 0;
+  return `
+    <div class="mq-cell" title="${escapeHtml(pool?.label || prefix)} · ${pct !== null ? `${pct.toFixed(1)}%` : "未采集"}${pool?.dropPct ? ` (周期掉点 -${pool.dropPct.toFixed(1)}%)` : ""}">
+      <div class="mq-cell-top">
+        <span>${escapeHtml(prefix)}${cd ? ` ${escapeHtml(cd)}` : ""}</span>
+        <span class="mq-pct ${tone}">${pctStr}</span>
+      </div>
+      <div class="mq-track">
+        <div class="mq-fill ${tone}" style="width:${widthPct}%"></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderRhythmSvgChart(
+  points: readonly TrendPoint[],
+  members: readonly BoardMemberSummary[],
+): string {
+  const W = 560;
+  const H = 148;
+  const padL = 34;
+  const padR = 8;
+  const padT = 10;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const colorMap = new Map(members.map((m) => [m.id, m.color]));
+  const nameMap = new Map(members.map((m) => [m.id, m.name]));
+  const maxTokens = Math.max(...points.map((p) => p.tokens), 1);
+
+  const n = Math.max(1, points.length);
+  const slotW = plotW / n;
+  const barW = Math.max(6, Math.min(22, slotW * 0.66));
+
+  const gridLines = [0, 0.5, 1]
+    .map((frac) => {
+      const y = (padT + plotH * (1 - frac)).toFixed(1);
+      const lbl = `${Math.round(frac * 100)}%`;
+      return `
+        <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--hairline)" stroke-dasharray="${frac === 0 ? "none" : "3 3"}" stroke-width="1" />
+        <text x="${padL - 6}" y="${Number(y) + 3.5}" text-anchor="end" font-size="9.5" fill="var(--muted)" class="mono">${lbl}</text>
+      `;
+    })
+    .join("");
+
+  const labelStep = n > 16 ? 4 : n > 10 ? 2 : 1;
+
+  const barsSvg = points
+    .map((p, idx) => {
+      const cx = padL + idx * slotW + slotW / 2;
+      const x = cx - barW / 2;
+      let curBottom = padT + plotH;
+
+      const slices =
+        p.byMember.length > 0
+          ? [...p.byMember].sort((a, b) => b.tokens - a.tokens)
+          : p.tokens > 0
+            ? [{ memberId: "", tokens: p.tokens, estUsd: p.estUsd }]
+            : [];
+
+      const rects = slices
+        .map((s) => {
+          const h = Math.max(1.5, (s.tokens / maxTokens) * plotH);
+          const y = curBottom - h;
+          curBottom = y;
+          const fill = colorMap.get(s.memberId) || "var(--primary)";
+          return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${escapeHtml(fill)}" />`;
+        })
+        .join("");
+
+      const topBreakdown = slices
+        .slice(0, 3)
+        .map((s) => {
+          const nm = nameMap.get(s.memberId) || "Family";
+          const pct = p.tokens > 0 ? Math.round((s.tokens / p.tokens) * 100) : 0;
+          return `${nm} ${pct}%`;
+        })
+        .join(" · ");
+      const tipText =
+        p.tokens > 0
+          ? `${p.label} · ${formatTokens(p.tokens)} (${formatUsd(p.estUsd)})${topBreakdown ? ` · ${topBreakdown}` : ""}`
+          : `${p.label} · 0 Tokens`;
+
+      const showLbl = idx % labelStep === 0 || idx === n - 1;
+      const xAxisText = showLbl
+        ? `<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" font-size="9.5" fill="var(--muted)" class="mono">${escapeHtml(p.label)}</text>`
+        : "";
+
+      return `
+        <g class="h-bar-g" data-chart-tip="${escapeHtml(tipText)}" style="cursor:pointer">
+          <rect x="${(padL + idx * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent" />
+          ${rects}
+          ${xAxisText}
+        </g>
+      `;
+    })
+    .join("");
+
+  return `
+    <svg class="svg-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+      ${gridLines}
+      ${barsSvg}
+    </svg>
+  `;
+}
+
+function renderExpandedMemberDetail(
+  m: BoardMemberSummary,
+  board: BoardPayload,
+  now: number,
+  zh: boolean,
+): string {
+  // Col 1: 4 shared pools attribution + Token KV grid
+  const poolRows = board.sharedQuota.pools
+    .map((p) => {
+      const sh = p.memberShares.find((s) => s.memberId === m.id);
+      const uPct = sh?.usageSharePct ?? 0;
+      const dPct = sh?.attributedDropPct ?? 0;
+      return `
+        <div style="margin-bottom:4px">
+          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px">
+            <span style="color:var(--body)">${escapeHtml(p.label)}</span>
+            <span class="mono" style="color:var(--ink)">${dPct > 0 ? `-${dPct.toFixed(1)}%` : "0%"} <span style="color:var(--muted)">(${zh ? "同池占比" : "pool"} ${uPct.toFixed(1)}%)</span></span>
+          </div>
+          <div class="meter-track" style="height:4px">
+            <div class="meter-fill ok" style="width:${Math.min(100, uPct)}%;background:${escapeHtml(m.color)}"></div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  // Col 2: 7-day personal daily bars
+  const max7d = Math.max(...m.daily7d.map((d) => d.tokens), 1);
+  const sum7dTok = m.daily7d.reduce((s, d) => s + d.tokens, 0);
+  const sum7dUsd = m.daily7d.reduce((s, d) => s + d.estUsd, 0);
+  const bars7d = m.daily7d
+    .map((d) => {
+      const hPct = d.tokens > 0 ? Math.max(6, Math.round((d.tokens / max7d) * 100)) : 3;
+      return `
+        <div class="d7-col" title="${escapeHtml(d.label)} · ${formatTokens(d.tokens)} Tokens · ${formatUsd(d.estUsd)} (${d.steps} ${zh ? "轮" : "turns"})">
+          <div class="d7-bar" style="height:${hPct}%;background:${d.tokens > 0 ? escapeHtml(m.color) : "var(--surface-strong)"}"></div>
+          <span class="d7-lbl">${escapeHtml(d.label)}</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  // Col 3: Member's models + synced devices
+  const memberModelsHtml =
+    m.models.length === 0
+      ? `<div style="font-size:11px;color:var(--muted)">${zh ? "当前周期无模型调用" : "No model activity"}</div>`
+      : m.models
+          .slice(0, 4)
+          .map(
+            (mm) => `
+              <div style="margin-bottom:4px">
+                <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px">
+                  <span style="font-weight:500;color:var(--ink)">${escapeHtml(mm.label)}</span>
+                  <span class="mono" style="color:var(--muted)">${formatTokens(mm.tokens)} · ${formatUsd(mm.estUsd)}</span>
+                </div>
+                <div class="meter-track" style="height:4px">
+                  <div class="meter-fill" style="width:${Math.min(100, mm.sharePct)}%;background:${mm.family === "thirdParty" ? "#8b5cf6" : "var(--primary)"}"></div>
+                </div>
+              </div>
+            `,
+          )
+          .join("");
+
+  const devsHtml =
+    m.devices.length === 0
+      ? `<div style="font-size:10.5px;color:var(--muted)">${zh ? "暂无同步设备" : "No synced devices"}</div>`
+      : m.devices
+          .slice(0, 3)
+          .map(
+            (d) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:10.5px;padding:4px 7px;background:var(--canvas-soft);border:1px solid var(--hairline-soft);border-radius:5px">
+                <span><strong class="mono">${escapeHtml(d.tag)}</strong> · ${escapeHtml(d.platform)} <span class="mono" style="color:var(--muted)">v${escapeHtml(d.clientVersion)}</span></span>
+                <span style="color:var(--muted)">${formatRelativeAgo(d.lastSeenAt, now, zh ? "zh" : "en")}</span>
+              </div>
+            `,
+          )
+          .join("");
+
+  return `
+    <div class="detail-grid">
+      <div class="detail-col">
+        <div class="detail-col-head">
+          <h4>${zh ? "共享池周期掉点分摊" : "Pool Cycle Drop Attribution"}</h4>
+          <span class="mono" style="font-size:10.5px;color:var(--muted)">±10m ${zh ? "共识" : "consensus"}</span>
+        </div>
+        <div>${poolRows}</div>
+        <div class="detail-kv-grid">
+          <div class="detail-kv-tile"><div class="detail-kv-lbl">${zh ? "未缓存输入" : "Input"}</div><div class="detail-kv-val">${formatTokens(m.inputTokens)}</div></div>
+          <div class="detail-kv-tile"><div class="detail-kv-lbl">${zh ? "输出生成" : "Output"}</div><div class="detail-kv-val">${formatTokens(m.outputTokens)}</div></div>
+          <div class="detail-kv-tile"><div class="detail-kv-lbl">${zh ? "缓存命中" : "Cache Read"}</div><div class="detail-kv-val">${formatTokens(m.cacheReadTokens)} (${m.cacheHitPct}%)</div></div>
+          <div class="detail-kv-tile"><div class="detail-kv-lbl">${zh ? "思考推理" : "Thinking"}</div><div class="detail-kv-val">${formatTokens(m.thinkingTokens)}</div></div>
+        </div>
+      </div>
+
+      <div class="detail-col">
+        <div class="detail-col-head">
+          <h4>${zh ? "近 7 日个人用量走势" : "7-Day Personal Trend"}</h4>
+          <span class="mono" style="font-size:10.5px;color:var(--muted)">${formatTokens(sum7dTok)} · ${formatUsd(sum7dUsd)}</span>
+        </div>
+        <div class="d7-plot">${bars7d}</div>
+      </div>
+
+      <div class="detail-col">
+        <div class="detail-col-head">
+          <h4>${zh ? "模型分布与设备" : "Models & Devices"}</h4>
+          <span class="mono" style="font-size:10.5px;color:var(--muted)">IDE ${m.desktopPct}% · CLI ${m.cliPct}%</span>
+        </div>
+        <div>${memberModelsHtml}</div>
+        <div style="margin-top:auto;padding-top:6px;border-top:1px solid var(--hairline-soft);display:flex;flex-direction:column;gap:4px">
+          ${devsHtml}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderGuideModal(state: UiState): string {
+  if (!state.showGuideModal) return "";
+  const zh = state.lang === "zh";
+  const cmds: Record<GuideOsTab, string> = {
+    "darwin-arm64": `mkdir -p ~/.local/bin && curl -fL https://github.com/Kosthi/agy-board/releases/latest/download/agy-board-darwin-arm64 -o ~/.local/bin/agy-board && chmod +x ~/.local/bin/agy-board`,
+    "darwin-x64": `mkdir -p ~/.local/bin && curl -fL https://github.com/Kosthi/agy-board/releases/latest/download/agy-board-darwin-x64 -o ~/.local/bin/agy-board && chmod +x ~/.local/bin/agy-board`,
+    "linux-x64": `mkdir -p ~/.local/bin && curl -fL https://github.com/Kosthi/agy-board/releases/latest/download/agy-board-linux-x64-musl -o ~/.local/bin/agy-board && chmod +x ~/.local/bin/agy-board`,
+    "linux-arm64": `mkdir -p ~/.local/bin && curl -fL https://github.com/Kosthi/agy-board/releases/latest/download/agy-board-linux-arm64 -o ~/.local/bin/agy-board && chmod +x ~/.local/bin/agy-board`,
+    "win-x64": `irm https://github.com/Kosthi/agy-board/releases/latest/download/agy-board-windows-x64.exe -OutFile agy-board.exe`,
+  };
+  const installCmd = cmds[state.guideOs];
+
+  return `
+    <div class="overlay" data-overlay-close="guide">
+      <div class="modal-card" onclick="event.stopPropagation()">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+          <div>
+            <h3 style="font-size:15px;font-weight:600">${zh ? "家庭成员 30 秒无感接入指南" : "30-Second Member Onboarding Guide"}</h3>
+            <div style="font-size:11.5px;color:var(--muted)">${zh ? "单文件约 2.5MB · 零运行时依赖 · 100% 符合 Google ToS" : "~2.5MB single binary · zero runtime dependencies · 100% ToS compliant"}</div>
+          </div>
+          <button class="btn btn-sm" data-action="close-guide">✕</button>
+        </div>
+
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">1. ${zh ? "下载对应系统单二进制客户端" : "Install the single-binary CLI"}</div>
+        <div class="seg-group" style="margin-bottom:8px;flex-wrap:wrap;height:auto;padding:3px">
+          <button class="${state.guideOs === "darwin-arm64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="darwin-arm64">macOS Apple Silicon</button>
+          <button class="${state.guideOs === "darwin-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="darwin-x64">macOS Intel</button>
+          <button class="${state.guideOs === "linux-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="linux-x64">Linux x64</button>
+          <button class="${state.guideOs === "linux-arm64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="linux-arm64">Linux ARM64</button>
+          <button class="${state.guideOs === "win-x64" ? "active" : ""}" style="padding:5px 8px" data-guide-os="win-x64">Windows x64</button>
+        </div>
+        <div class="code-line" style="margin-bottom:14px">
+          <code>${escapeHtml(installCmd)}</code>
+          <button class="btn btn-sm btn-primary" data-copy="${escapeHtml(installCmd)}">${zh ? "复制" : "Copy"}</button>
+        </div>
+
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">2. ${zh ? "粘贴管理员发来的专属入组命令" : "Run your invite join command"}</div>
+        <div style="font-size:12px;color:var(--body);margin-bottom:6px">${zh ? "自动完成身份绑定、安装零阻塞 Stop Hook 与 CLI statusLine 链式串联，并完成首次同步：" : "Automatically binds identity, installs zero-blocking hooks & statusLine tap, and runs initial sync:"}</div>
+        <div class="code-line" style="margin-bottom:14px">
+          <code>agy-board join "agyboard://join?d=..."</code>
+        </div>
+
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">3. ${zh ? "日常零打扰使用" : "Everyday commands"}</div>
+        <div style="font-size:12px;color:var(--body);line-height:1.6">
+          • ${zh ? "在 Antigravity 对话框直接输入" : "Type"} <code class="mono">/family</code> — ${zh ? "本地 <2ms 零 Token 查看 4 池余量快照" : "0-token instant quota snapshot"}<br/>
+          • ${zh ? "终端执行" : "Run"} <code class="mono">agy-board open</code> — ${zh ? "签发一次性免密票据直接打开网页看板" : "Passwordless 1-click browser login"}<br/>
+          • ${zh ? "切到自己的个人/公司非家庭组账号时，本时段增量会自动记入本地差额账本免计，绝不串账。" : "Non-family account turns are automatically excluded locally."}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderManageModal(state: UiState, board: BoardPayload): string {
+  if (!state.showManageModal) return "";
+  const zh = state.lang === "zh";
+  const isAdmin = board.viewer.scope === "admin";
+  const activeTab: AdminTab = !isAdmin ? "password" : state.adminTab;
+
+  const latestInviteHtml = state.latestInvite
+    ? (() => {
+        const joinCmd = `agy-board join "${state.latestInvite.inviteUri}"`;
+        return `
+          <div class="invite-box">
+            <div style="font-weight:600;font-size:12.5px">
+              🎉 ${zh ? `已为「${escapeHtml(state.latestInvite.member.name)}」生成入组命令` : `Invite ready for ${escapeHtml(state.latestInvite.member.name)}`}${state.latestInvite.webUsername ? ` (Web: <code class="mono">${escapeHtml(state.latestInvite.webUsername)}</code>)` : ""}
+            </div>
+            <div class="code-line">
+              <code>${escapeHtml(joinCmd)}</code>
+              <button class="btn btn-sm btn-primary" data-copy="${escapeHtml(joinCmd)}">${zh ? "一键复制" : "Copy"}</button>
+            </div>
+          </div>
+        `;
+      })()
+    : "";
+
+  let paneTitle = "";
+  let paneBody = "";
+
+  if (activeTab === "members" && isAdmin) {
+    paneTitle = zh ? "家庭组成员与邀请码管理" : "Family Members & Invites";
+    const rows = board.members
+      .map(
+        (m) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid var(--hairline);border-radius:8px;background:var(--canvas-soft);margin-bottom:7px">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="dot" style="width:9px;height:9px;background:${escapeHtml(m.color)}"></span>
+              <div>
+                <div style="font-weight:600;font-size:13px">${escapeHtml(m.name)} ${m.role === "admin" ? `<span class="ntag ntag-gray">${zh ? "管理员" : "admin"}</span>` : ""}</div>
+                <div style="font-size:11px;color:var(--muted)">${m.emailHint ? escapeHtml(m.emailHint) : zh ? "未限定邮箱" : "unbound email"} · <span class="mono">${formatTokens(m.totalTokens)} (${formatUsd(m.estUsd)})</span></div>
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button class="btn btn-sm" data-action="rotate-token" data-id="${escapeHtml(m.id)}">${zh ? "重置邀请码" : "Reset Invite"}</button>
+              <button class="btn btn-sm btn-danger" data-action="remove-member" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">${zh ? "移除" : "Remove"}</button>
+            </div>
+          </div>
+        `,
+      )
+      .join("");
+
+    paneBody = `
+      <form id="invite-form" class="form-grid" style="margin-bottom:14px">
+        <div class="field">
+          <label>${zh ? "成员昵称 *" : "Member Name *"}</label>
+          <input type="text" name="name" required maxlength="40" placeholder="${zh ? "例如：nanmugege / 小林" : "e.g. Alice"}" />
+        </div>
+        <div class="field">
+          <label>${zh ? "绑定家庭组 Gmail（可选 · 仅存 SHA-256）" : "Bound Family Gmail (optional, SHA-256 only)"}</label>
+          <input type="email" name="email" placeholder="member@gmail.com" />
+        </div>
+        <div class="field">
+          <label>${zh ? "角色权限" : "Role"}</label>
+          <select name="role">
+            <option value="member" selected>${zh ? "家庭成员 (member)" : "Member"}</option>
+            <option value="admin">${zh ? "管理员 (admin)" : "Admin"}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>${zh ? "顺便开通网页登录用户名（可选）" : "Web Username (optional)"}</label>
+          <input type="text" name="webUsername" maxlength="32" placeholder="${zh ? "留空则仅用 CLI open 登录" : "optional"}" />
+        </div>
+        <div class="field span-2">
+          <label>${zh ? "网页登录初始密码（填写了网页用户名时必填，≥8位）" : "Initial Web Password (>= 8 chars if username set)"}</label>
+          <input type="password" name="webPassword" minlength="8" maxlength="128" placeholder="${zh ? "至少 8 位字符" : "At least 8 characters"}" />
+        </div>
+        <div class="field span-2">
+          <button type="submit" class="btn btn-primary" style="height:34px">${zh ? "+ 创建成员并生成一键入组命令" : "+ Create Member & Generate Invite"}</button>
+        </div>
+      </form>
+      ${latestInviteHtml}
+      <div style="margin-top:16px">
+        <div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:8px">${zh ? `已登记成员 (${board.members.length}/6)` : `Active Members (${board.members.length}/6)`}</div>
+        ${rows || `<div style="font-size:12px;color:var(--muted)">${zh ? "暂无成员" : "No members yet"}</div>`}
+      </div>
+    `;
+  } else if (activeTab === "web-users" && isAdmin) {
+    paneTitle = zh ? "网页登录账号与密码管理" : "Web Login Accounts";
+    const memberOpts = board.members
+      .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
+      .join("");
+    const userRows = state.webUsers
+      .map(
+        (u) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 11px;border:1px solid var(--hairline);border-radius:8px;background:var(--canvas-soft);margin-bottom:6px">
+            <div>
+              <strong class="mono">${escapeHtml(u.username)}</strong>
+              <span class="ntag ntag-gray" style="margin-left:6px">${u.role === "admin" ? (zh ? "管理员" : "admin") : zh ? "只读成员" : "member"}</span>
+              ${u.memberName ? `<span style="font-size:11.5px;color:var(--muted);margin-left:6px">→ ${escapeHtml(u.memberName)}</span>` : ""}
+            </div>
+            ${
+              board.viewer.username === u.username
+                ? `<span class="ntag ntag-tier">${zh ? "当前会话" : "Current"}</span>`
+                : `<button class="btn btn-sm btn-danger" data-action="delete-web-user" data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">${zh ? "删除" : "Delete"}</button>`
+            }
+          </div>
+        `,
+      )
+      .join("");
+
+    paneBody = `
+      <div style="font-size:12px;color:var(--muted);margin-bottom:12px">${zh ? "可为家人创建独立网页查看账号；输入已存在的用户名提交即可直接重置其密码。" : "Create web viewer accounts or submit an existing username to reset its password."}</div>
+      <form id="web-user-form" class="form-grid" style="margin-bottom:16px">
+        <div class="field">
+          <label>${zh ? "登录用户名 *" : "Username *"}</label>
+          <input type="text" name="username" required minlength="2" maxlength="32" placeholder="username" />
+        </div>
+        <div class="field">
+          <label>${zh ? "登录密码 *（≥8位）" : "Password * (>=8 chars)"}</label>
+          <input type="password" name="password" required minlength="8" maxlength="128" placeholder="••••••••" />
+        </div>
+        <div class="field">
+          <label>${zh ? "权限角色" : "Role"}</label>
+          <select name="role">
+            <option value="member" selected>${zh ? "成员只读" : "Member (Read-only)"}</option>
+            <option value="admin">${zh ? "管理员" : "Admin"}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>${zh ? "关联成员（可选）" : "Linked Member"}</label>
+          <select name="memberId">
+            <option value="">${zh ? "不关联特定成员" : "None"}</option>
+            ${memberOpts}
+          </select>
+        </div>
+        <div class="field span-2">
+          <button type="submit" class="btn btn-primary" style="height:34px">${zh ? "保存网页账号 / 重置密码" : "Save Account / Reset Password"}</button>
+        </div>
+      </form>
+      <div>${userRows}</div>
+    `;
+  } else if (activeTab === "settings" && isAdmin) {
+    paneTitle = zh ? "看板通用设置" : "Board Settings";
+    paneBody = `
+      <form id="title-form" class="auth-stack" style="margin-top:0">
+        <div class="field">
+          <label>${zh ? "家庭组看板标题" : "Board Title"}</label>
+          <input type="text" name="boardTitle" required maxlength="60" value="${escapeHtml(board.boardTitle)}" />
+        </div>
+        <button type="submit" class="btn btn-primary" style="align-self:flex-start;height:34px">${zh ? "保存设置" : "Save Settings"}</button>
+      </form>
+    `;
+  } else {
+    paneTitle = zh ? "修改我的登录密码" : "Change My Password";
+    paneBody = board.viewer.username
+      ? `
+        <form id="password-form" class="auth-stack" style="margin-top:0;max-width:380px">
+          <div class="field">
+            <label>${zh ? `当前登录账号：${board.viewer.username}` : `Account: ${board.viewer.username}`}</label>
+          </div>
+          <div class="field">
+            <label>${zh ? "当前密码 *" : "Current Password *"}</label>
+            <input type="password" name="currentPassword" required autocomplete="current-password" />
+          </div>
+          <div class="field">
+            <label>${zh ? "新密码 *（至少 8 位）" : "New Password * (>= 8 chars)"}</label>
+            <input type="password" name="newPassword" required minlength="8" maxlength="128" autocomplete="new-password" />
+          </div>
+          <div class="field">
+            <label>${zh ? "确认新密码 *" : "Confirm New Password *"}</label>
+            <input type="password" name="confirmPassword" required minlength="8" maxlength="128" autocomplete="new-password" />
+          </div>
+          <button type="submit" class="btn btn-primary" style="align-self:flex-start;height:34px">${zh ? "更新密码（自动注销旧会话）" : "Update Password"}</button>
+        </form>
+      `
+      : `<div style="font-size:12.5px;color:var(--body)">${zh ? "当前会话通过 CLI 免密票据或 ADMIN_KEY 登录，未绑定个人网页用户名。如需管理网页账号请切至「网页登录账号」标签页。" : "Logged in via CLI ticket or ADMIN_KEY."}</div>`;
+  }
+
+  const viewerName =
+    board.viewer.username || board.viewer.memberName || (isAdmin ? "Admin" : "Member");
+
+  return `
+    <div class="overlay" data-overlay-close="manage">
+      <div class="settings-modal" onclick="event.stopPropagation()">
+        <aside class="settings-sidebar">
+          <div>
+            <div class="sidebar-head">
+              <div class="sidebar-title">${zh ? "家庭组管理" : "Family Admin"}</div>
+              <div class="sidebar-sub">${escapeHtml(viewerName)} · ${isAdmin ? (zh ? "管理员" : "Admin") : zh ? "成员" : "Member"}</div>
+            </div>
+            <nav class="sidebar-nav">
+              ${
+                isAdmin
+                  ? `<button class="${activeTab === "members" ? "active" : ""}" data-admin-tab="members"><span>${zh ? "成员与邀请" : "Members & Invites"}</span><span class="mono" style="font-size:11px;color:var(--muted)">${board.members.length}/6</span></button>
+                     <button class="${activeTab === "web-users" ? "active" : ""}" data-admin-tab="web-users"><span>${zh ? "网页登录账号" : "Web Accounts"}</span><span class="mono" style="font-size:11px;color:var(--muted)">${state.webUsers.length}</span></button>
+                     <button class="${activeTab === "settings" ? "active" : ""}" data-admin-tab="settings"><span>${zh ? "看板设置" : "Board Settings"}</span></button>`
+                  : ""
+              }
+              <button class="${activeTab === "password" ? "active" : ""}" data-admin-tab="password"><span>${zh ? "修改密码" : "Password"}</span></button>
+            </nav>
+          </div>
+          <div>
+            <button class="btn btn-danger" style="width:100%;justify-content:center;border:1px solid var(--hairline)" data-action="logout">${zh ? "退出登录" : "Sign Out"}</button>
+            <div style="font-size:10.5px;color:var(--muted);text-align:center;margin-top:8px" class="mono">agy-board v${escapeHtml(board.serverVersion)}</div>
+          </div>
+        </aside>
+        <div class="settings-main">
+          <div class="settings-topbar">
+            <span class="settings-pane-title">${paneTitle}</span>
+            <button class="btn btn-sm" data-action="close-manage">✕</button>
+          </div>
+          <div class="settings-body">
+            ${paneBody}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 function renderSetupScreen(state: UiState, status: AuthStatusPayload): string {
   return `
     <div class="auth-shell">
-      <div class="auth-card" style="max-width:500px">
+      <div class="auth-card" style="max-width:480px">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-          <div class="brand">
-            <div class="brand-logo">AG</div>
+          <div class="brand-cluster">
+            <span class="brand-mark">${BRAND_MARK_SVG}</span>
             <div>
-              <h1 style="font-size:18px;margin:0">首次部署安全初始化</h1>
-              <div style="font-size:12px;color:var(--text-muted)">设置管理员登录账号与密码（PBKDF2 加密存储）</div>
+              <div style="font-size:16px;font-weight:600">首次部署安全初始化</div>
+              <div style="font-size:11.5px;color:var(--muted)">设置管理员登录账号与密码（PBKDF2-SHA256 加密存储）</div>
             </div>
           </div>
-          <button class="btn" data-action="toggle-theme">${state.theme === "dark" ? "☀" : "☾"}</button>
+          <button class="btn btn-icon" data-action="toggle-theme">${state.theme === "dark" ? "☀" : "☾"}</button>
         </div>
 
-        ${state.error ? `<div style="margin-top:14px;padding:10px 12px;border-radius:9px;background:rgba(239,68,68,0.1);color:var(--danger);font-size:13px">⚠️ ${escapeHtml(state.error)}</div>` : ""}
+        ${state.error ? `<div style="margin-top:12px;padding:9px 11px;border-radius:8px;background:var(--danger-bg);color:var(--danger);font-size:12.5px">${escapeHtml(state.error)}</div>` : ""}
 
         <form id="setup-form" class="auth-stack">
           ${
             status.requiresAdminKeyForSetup
               ? `<div class="field">
-                   <label>校验 ADMIN_KEY（检测到云端已配置 ADMIN_KEY Secret）*</label>
+                   <label>校验 ADMIN_KEY（检测到已配置 ADMIN_KEY Secret）*</label>
                    <input type="password" name="adminKey" required placeholder="输入配置的 ADMIN_KEY" />
                  </div>`
               : ""
           }
           <div class="field">
-            <label>看板名称</label>
+            <label>家庭组看板名称</label>
             <input type="text" name="boardTitle" maxlength="60" value="${escapeHtml(status.boardTitle)}" />
           </div>
           <div class="field">
             <label>管理员登录用户名 *（2~32 位字母/数字/下划线）</label>
             <input type="text" name="username" required minlength="2" maxlength="32" autocomplete="username" placeholder="例如：admin" />
           </div>
-          <div class="field">
-            <label>登录密码 *（至少 8 位）</label>
-            <input type="password" name="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位强密码" />
-          </div>
-          <div class="field">
-            <label>确认登录密码 *</label>
-            <input type="password" name="confirmPassword" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="再次输入密码" />
+          <div class="form-grid">
+            <div class="field">
+              <label>登录密码 *（≥8位）</label>
+              <input type="password" name="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位密码" />
+            </div>
+            <div class="field">
+              <label>确认登录密码 *</label>
+              <input type="password" name="confirmPassword" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="再次输入密码" />
+            </div>
           </div>
           <hr class="auth-divider" />
-          <div style="font-size:12px;color:var(--text-muted)">可选：顺便创建你自己的家庭组成员并生成 CLI 入组命令</div>
-          <div class="field">
-            <label>我的成员昵称（可选）</label>
-            <input type="text" name="memberName" maxlength="40" placeholder="例如：Koschei" />
+          <div style="font-size:11.5px;color:var(--muted)">可选：顺便创建你自己的家庭组成员并生成 CLI 入组命令</div>
+          <div class="form-grid">
+            <div class="field">
+              <label>我的成员昵称（可选）</label>
+              <input type="text" name="memberName" maxlength="40" placeholder="例如：Koschei" />
+            </div>
+            <div class="field">
+              <label>家庭组 Gmail（仅存 SHA-256）</label>
+              <input type="email" name="email" placeholder="family@gmail.com" />
+            </div>
           </div>
-          <div class="field">
-            <label>绑定我的家庭组 Gmail（可选，服务端仅存 SHA-256 哈希防串账）</label>
-            <input type="email" name="email" placeholder="your-family@gmail.com" />
-          </div>
-          <button type="submit" class="btn btn-primary" style="justify-content:center;padding:10px">
-            完成初始化并登录看板
+          <button type="submit" class="btn btn-primary" style="height:36px;margin-top:4px">
+            完成初始化并进入看板
           </button>
         </form>
       </div>
@@ -137,17 +687,17 @@ function renderLoginScreen(state: UiState, status: AuthStatusPayload): string {
     <div class="auth-shell">
       <div class="auth-card">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-          <div class="brand">
-            <div class="brand-logo">AG</div>
+          <div class="brand-cluster">
+            <span class="brand-mark">${BRAND_MARK_SVG}</span>
             <div>
-              <h1 style="font-size:18px;margin:0">${escapeHtml(status.boardTitle)}</h1>
-              <div style="font-size:12px;color:var(--text-muted)">受保护的家庭组共享额度看板 · 请登录</div>
+              <div style="font-size:16px;font-weight:600">${escapeHtml(status.boardTitle)}</div>
+              <div style="font-size:11.5px;color:var(--muted)">受保护的家庭组共享额度看板</div>
             </div>
           </div>
-          <button class="btn" data-action="toggle-theme" title="切换亮/暗色主题">${state.theme === "dark" ? "☀" : "☾"}</button>
+          <button class="btn btn-icon" data-action="toggle-theme" title="切换主题">${state.theme === "dark" ? "☀" : "☾"}</button>
         </div>
 
-        ${state.error ? `<div style="margin-top:14px;padding:10px 12px;border-radius:9px;background:rgba(239,68,68,0.1);color:var(--danger);font-size:13px">⚠️ ${escapeHtml(state.error)}</div>` : ""}
+        ${state.error ? `<div style="margin-top:12px;padding:9px 11px;border-radius:8px;background:var(--danger-bg);color:var(--danger);font-size:12.5px">${escapeHtml(state.error)}</div>` : ""}
 
         <form id="login-form" class="auth-stack">
           ${
@@ -165,18 +715,18 @@ function renderLoginScreen(state: UiState, status: AuthStatusPayload): string {
                    <input type="password" name="password" required autocomplete="current-password" placeholder="输入登录密码" />
                  </div>`
           }
-          <button type="submit" class="btn btn-primary" style="justify-content:center;padding:10px">
-            🔒 登录看板
+          <button type="submit" class="btn btn-primary" style="height:36px;margin-top:2px">
+            登录看板
           </button>
         </form>
 
         <hr class="auth-divider" />
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-muted)">
-          <span>已绑定终端也可运行 <code>agy-board open</code> 免密进入</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">
+          <span>终端运行 <code class="mono">agy-board open</code> 可免密进入</span>
           ${
             status.hasAdminKeyConfigured
-              ? `<button class="btn" style="padding:3px 9px;font-size:11.5px" data-action="toggle-adminkey-mode">
-                   ${showAdminKeyMode ? "使用账号密码登录" : "使用 ADMIN_KEY 登录"}
+              ? `<button class="btn btn-sm" data-action="toggle-adminkey-mode">
+                   ${showAdminKeyMode ? "账号密码登录" : "ADMIN_KEY 登录"}
                  </button>`
               : ""
           }
@@ -187,498 +737,480 @@ function renderLoginScreen(state: UiState, status: AuthStatusPayload): string {
   `;
 }
 
-function renderPoolCard(pool: SharedPoolStatus, now: number): string {
-  const pct = pool.remainingPct;
-  const hasData = pct !== null;
-  const remColor =
-    pct === null
-      ? "var(--text-muted)"
-      : pct <= 10
-        ? "var(--danger)"
-        : pct <= 25
-          ? "var(--warn)"
-          : "var(--ok)";
-
-  const activeShares = pool.memberShares.filter(
-    (s) => s.attributedDropPct > 0 || s.usageSharePct > 0,
-  );
-  const segmentsHtml: string[] = [];
-
-  if (hasData) {
-    for (const s of activeShares) {
-      if (s.attributedDropPct > 0) {
-        segmentsHtml.push(
-          `<div class="stacked-seg" style="width:${Math.min(100, s.attributedDropPct)}%;background:${escapeHtml(s.color)}" title="${escapeHtml(s.memberName)}: 分摊掉点 -${s.attributedDropPct}% (占同池用量 ${s.usageSharePct}%)"></div>`,
-        );
-      }
-    }
-    segmentsHtml.push(
-      `<div class="stacked-seg" style="width:${Math.max(0, pct)}%;background:${remColor};opacity:0.85;margin-left:auto" title="剩余可用 ${pct}%"></div>`,
-    );
-  }
-
-  const dropText =
-    pool.dropPct !== null && pool.dropPct > 0
-      ? `本周期已消耗 <strong>-${pool.dropPct.toFixed(1)}%</strong>`
-      : hasData
-        ? "本周期暂无掉点"
-        : "等待家庭成员同步 agy usage --json";
-
-  const sharesLegend =
-    activeShares.length > 0
-      ? activeShares
-          .map(
-            (s) =>
-              `<span><i class="dot" style="background:${escapeHtml(s.color)}"></i>${escapeHtml(s.memberName)} <strong>${s.usageSharePct.toFixed(1)}%</strong>${s.attributedDropPct > 0 ? ` (-${s.attributedDropPct.toFixed(1)}%)` : ""}</span>`,
-          )
-          .join("")
-      : `<span>本周期暂无同模型池 Token 记录</span>`;
-
-  return `
-    <div class="card">
-      <div class="pool-card-top">
-        <div>
-          <div class="pool-title">${escapeHtml(pool.label)}</div>
-          <div class="pool-meta">${formatCountdown(pool.resetAt, now)}</div>
-        </div>
-        <div>
-          <div class="pool-pct" style="color:${remColor}">${hasData ? `${pct.toFixed(1)}%` : "—"}</div>
-          <div class="pool-meta" style="text-align:right">剩余可用</div>
-        </div>
-      </div>
-      <div class="stacked-bar">${segmentsHtml.join("")}</div>
-      <div class="pool-meta">${dropText}</div>
-      <div class="pool-shares">${sharesLegend}</div>
-    </div>
-  `;
-}
-
-function renderTrendChart(points: readonly TrendPoint[], metric: "tokens" | "usd"): string {
-  const values = points.map((p) => (metric === "tokens" ? p.tokens : p.estUsd));
-  const maxVal = Math.max(...values, metric === "tokens" ? 1000 : 0.01);
-
-  const colsHtml = points
-    .map((p) => {
-      const val = metric === "tokens" ? p.tokens : p.estUsd;
-      const totalPct = Math.max(val > 0 ? 3 : 0, Math.min(100, (val / maxVal) * 100));
-      const totalTok = p.geminiTokens + p.thirdPartyTokens;
-      const tpRatio = totalTok > 0 ? p.thirdPartyTokens / totalTok : 0;
-      const gemRatio = 1 - tpRatio;
-      const tip = `${p.label} · ${formatTokens(p.tokens)} Tokens · 参考 ${formatUsd(p.estUsd)} (Gemini ${formatTokens(p.geminiTokens)} / Claude&GPT ${formatTokens(p.thirdPartyTokens)})`;
-      return `
-        <div class="chart-col" title="${escapeHtml(tip)}">
-          <div class="chart-stack" style="height:${totalPct.toFixed(1)}%">
-            <div class="chart-seg-tp" style="height:${(tpRatio * 100).toFixed(1)}%"></div>
-            <div class="chart-seg-gem" style="height:${(gemRatio * 100).toFixed(1)}%"></div>
-          </div>
-        </div>
-      `;
-    })
-    .join("");
-
-  const step = points.length > 16 ? 3 : 1;
-  const labelsHtml = points
-    .map(
-      (p, idx) =>
-        `<div class="chart-lbl">${idx % step === 0 || idx === points.length - 1 ? escapeHtml(p.label) : ""}</div>`,
-    )
-    .join("");
-
-  return `
-    <div class="chart-bars">${colsHtml}</div>
-    <div class="chart-labels">${labelsHtml}</div>
-  `;
-}
-
 export function renderApp(state: UiState): string {
   if (!state.authStatus) {
     return `
       <div class="auth-shell">
-        <div class="card" style="padding:36px 48px;text-align:center">
-          ${state.error ? `<p style="color:var(--danger)">❌ ${escapeHtml(state.error)}</p><button class="btn btn-primary" data-action="refresh">重试</button>` : "正在验证安全会话..."}
+        <div class="auth-card" style="text-align:center;padding:36px">
+          ${state.error ? `<p style="color:var(--danger);margin-bottom:12px">${escapeHtml(state.error)}</p><button class="btn btn-primary" data-action="refresh">重试</button>` : `<span class="mono" style="color:var(--muted)">正在连接 agy-board...</span>`}
         </div>
       </div>
     `;
   }
 
-  // Gate 1: Brand new board -> First-boot admin username + password setup
   if (!state.authStatus.initialized && !state.authStatus.authenticated) {
     return renderSetupScreen(state, state.authStatus);
   }
 
-  // Gate 2: Unauthenticated visitor -> Username + Password Login page
   if (!state.authStatus.authenticated) {
     return renderLoginScreen(state, state.authStatus);
   }
 
   const board = state.board;
-  const now = Date.now();
-  const periodLabel =
-    state.period === "today" ? "近 24 小时" : state.period === "7d" ? "近 7 天" : "近 30 天";
-
   if (!board) {
     return `
-      <div class="container">
-        <div class="card" style="text-align:center;padding:48px">
-          ${state.error ? `<p style="color:var(--danger)">❌ ${escapeHtml(state.error)}</p><button class="btn btn-primary" data-action="refresh">重试</button>` : "正在加载家庭组看板数据..."}
+      <div class="auth-shell">
+        <div class="auth-card" style="text-align:center;padding:36px">
+          ${state.error ? `<p style="color:var(--danger);margin-bottom:12px">${escapeHtml(state.error)}</p><button class="btn btn-primary" data-action="refresh">重试</button>` : `<span class="mono" style="color:var(--muted)">正在加载看板数据...</span>`}
         </div>
       </div>
     `;
   }
 
-  const isAdmin = board.viewer.scope === "admin";
-  const trendSeries = board.trends[state.trendGranularity];
+  const now = Date.now();
+  const zh = state.lang === "zh";
+  const todayMd = (() => {
+    const d = new Date(now);
+    return `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`;
+  })();
 
-  const membersRowsHtml =
-    board.members.length === 0
-      ? `<tr><td colspan="${isAdmin ? 7 : 6}" style="text-align:center;color:var(--text-muted);padding:28px">暂无家庭成员，请在下方管理台创建第一位成员并复制入组命令。</td></tr>`
-      : board.members
-          .map((m) => {
-            const acctBadge =
-              m.accountStatus === "verified"
-                ? `<span class="pill ok">✓ 家庭组号</span>`
-                : m.accountStatus === "mismatch"
-                  ? `<span class="pill warn">⏸ 非家庭号免计</span>`
-                  : m.hasBoundEmail
-                    ? `<span class="pill">待校验邮箱</span>`
-                    : `<span class="pill">未限邮箱</span>`;
+  const poolMap = new Map(board.sharedQuota.pools.map((p) => [p.pool, p]));
+  const g5 = poolMap.get("gemini-5h");
+  const gw = poolMap.get("gemini-weekly");
+  const tp5 = poolMap.get("3p-5h");
+  const tpw = poolMap.get("3p-weekly");
 
-            const adminActions = isAdmin
-              ? `<td>
-                   <button class="btn" style="padding:4px 8px;font-size:12px" data-action="rotate-token" data-id="${escapeHtml(m.id)}" title="重置并生成新邀请码">重置邀请码</button>
-                   <button class="btn btn-danger" style="padding:4px 8px;font-size:12px" data-action="remove-member" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">移除</button>
-                 </td>`
-              : "";
+  const tierShort = board.sharedQuota.planTier
+    .replace(/^Google AI\s+/i, "")
+    .trim();
+  const quotaStale = Boolean(
+    board.sharedQuota.observedAt && now - board.sharedQuota.observedAt > 2 * 3_600_000,
+  );
 
-            return `
-              <tr>
-                <td>
-                  <div style="display:flex;align-items:center;gap:8px">
-                    <span class="dot" style="width:10px;height:10px;background:${escapeHtml(m.color)}"></span>
-                    <div>
-                      <div style="font-weight:700">${escapeHtml(m.name)} ${m.role === "admin" ? `<span class="pill">管理员</span>` : ""} ${board.viewer.memberId === m.id ? `<span class="pill tier">我</span>` : ""}</div>
-                      <div style="font-size:11.5px;color:var(--text-muted)">${m.emailHint ? escapeHtml(m.emailHint) : "未绑定邮箱提示"} · ${formatRelativeAgo(m.lastSeenAt, now)}</div>
-                    </div>
-                  </div>
-                </td>
-                <td>
-                  <span class="pill ${m.online ? "ok" : ""}">${m.online ? "● 在线" : "○ 离线"}</span>
-                  ${acctBadge}
-                </td>
-                <td>
-                  <div class="share-mini-bar">
-                    <div style="height:100%;width:${Math.min(100, m.sharePct)}%;background:${escapeHtml(m.color)}"></div>
-                  </div>
-                  <strong>${m.sharePct.toFixed(1)}%</strong>
-                </td>
-                <td class="num">
-                  <div><strong>${formatTokens(m.totalTokens)}</strong></div>
-                  <div style="font-size:11.5px;color:var(--text-muted)">入 ${formatTokens(m.inputTokens)} / 出 ${formatTokens(m.outputTokens)} / 缓存 ${formatTokens(m.cacheReadTokens)}</div>
-                </td>
-                <td class="num">${m.steps.toLocaleString()}</td>
-                <td class="num"><strong>${formatUsd(m.estUsd)}</strong></td>
-                ${adminActions}
-              </tr>
-            `;
-          })
-          .join("");
+  // Active reset window hint string for KPI Card 2 header
+  const resetHints: string[] = [];
+  if (g5?.resetAt && g5.resetAt > now) {
+    resetHints.push(`5h ${formatShortCd(g5.resetAt, now)} (${formatResetClockHint(g5.resetAt, false)})`);
+  }
+  if (gw?.resetAt && gw.resetAt > now) {
+    resetHints.push(`${zh ? "周" : "Wk"} ${formatShortCd(gw.resetAt, now)} (${formatResetClockHint(gw.resetAt, true)})`);
+  }
 
-  const modelsHtml =
-    board.models.length === 0
-      ? `<div style="color:var(--text-muted);font-size:13px;padding:12px 0">当前时间窗口内暂无模型调用记录</div>`
-      : board.models
-          .slice(0, 8)
+  // Overall quota status badge for KPI Card 3
+  const minPoolPct = board.sharedQuota.pools.reduce<number | null>((acc, p) => {
+    if (p.remainingPct === null) return acc;
+    return acc === null ? p.remainingPct : Math.min(acc, p.remainingPct);
+  }, null);
+
+  const statusBadge =
+    minPoolPct === null
+      ? `<span class="ntag ntag-gray">${zh ? "等待额度上报" : "Pending Quota"}</span>`
+      : minPoolPct <= 10
+        ? `<span class="ntag ntag-over">${zh ? "额度吃紧" : "Quota Critical"}</span>`
+        : minPoolPct <= 25
+          ? `<span class="ntag ntag-warn">${zh ? "余量偏低" : "Low Margin"}</span>`
+          : `<span class="ntag ntag-good">${zh ? "份额均衡" : "Balanced"}</span>`;
+
+  // Sort members according to active column
+  const sortedMembers = [...board.members].sort((a, b) => {
+    if (state.sortBy === "tokens") return b.totalTokens - a.totalTokens || b.estUsd - a.estUsd;
+    if (state.sortBy === "drop") return b.weeklyPoolDropSharePct - a.weeklyPoolDropSharePct || b.sharePct - a.sharePct;
+    return b.sharePct - a.sharePct || b.totalTokens - a.totalTokens;
+  });
+
+  const activeShareMembers = sortedMembers.filter((m) => m.sharePct > 0);
+  const ribbonSegments =
+    activeShareMembers.length > 0
+      ? activeShareMembers
           .map(
-            (mod) => `
-              <div style="margin-bottom:11px">
-                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:3px">
-                  <span style="font-weight:600">${escapeHtml(mod.model)}</span>
-                  <span style="color:var(--text-muted)">${formatTokens(mod.tokens)} · ${formatUsd(mod.estUsd)} (${mod.sharePct.toFixed(1)}%)</span>
-                </div>
-                <div style="height:6px;background:var(--surface-subtle);border-radius:999px;overflow:hidden">
-                  <div style="height:100%;width:${Math.min(100, mod.sharePct)}%;background:${mod.family === "thirdParty" ? "var(--third-party)" : "var(--gemini)"}"></div>
-                </div>
-              </div>
-            `,
+            (m) =>
+              `<div class="ribbon-seg" style="width:${m.sharePct}%;background:${escapeHtml(m.color)}" data-toggle-member="${escapeHtml(m.id)}" title="${escapeHtml(m.name)} ${m.sharePct.toFixed(1)}%"></div>`,
           )
-          .join("");
+          .join("")
+      : `<div class="ribbon-seg" style="width:100%;background:var(--surface-strong)"></div>`;
 
-  const latestInviteHtml = state.latestInvite
-    ? (() => {
-        const joinCmd = `agy-board join "${state.latestInvite.inviteUri}"`;
-        return `
-          <div class="invite-box">
-            <div style="font-weight:700;font-size:13.5px">
-              🎉 已为「${escapeHtml(state.latestInvite.member.name)}」生成专属入组凭证${state.latestInvite.webUsername ? `（已同步开通网页登录账号：<code>${escapeHtml(state.latestInvite.webUsername)}</code>）` : ""}：
-            </div>
-            <div class="code-line">
-              <code>${escapeHtml(joinCmd)}</code>
-              <button class="btn btn-primary" style="padding:5px 11px;font-size:12px;flex-shrink:0" data-copy="${escapeHtml(joinCmd)}">一键复制入组命令</button>
-            </div>
-          </div>
-        `;
-      })()
-    : "";
+  const ribbonLegend =
+    activeShareMembers.length > 0
+      ? activeShareMembers
+          .map(
+            (m) =>
+              `<span class="legend-item" data-toggle-member="${escapeHtml(m.id)}"><i class="dot" style="background:${escapeHtml(m.color)}"></i>${escapeHtml(m.name)} <strong class="mono">${m.sharePct.toFixed(1)}%</strong></span>`,
+          )
+          .join("")
+      : `<span style="color:var(--muted)">${zh ? "当前窗口暂无已上报 Token 用量" : "No usage reported in this window"}</span>`;
 
-  const webUsersRowsHtml = state.webUsers
-    .map(
-      (u) => `
-        <tr>
-          <td><strong>${escapeHtml(u.username)}</strong> ${board.viewer.username === u.username ? `<span class="pill tier">当前登录</span>` : ""}</td>
-          <td><span class="pill">${u.role === "admin" ? "管理员" : "家庭成员"}</span></td>
-          <td>${u.memberName ? escapeHtml(u.memberName) : `<span style="color:var(--text-muted)">仅看板查看</span>`}</td>
-          <td>
-            ${
-              board.viewer.username === u.username
-                ? `<span style="font-size:12px;color:var(--text-muted)">使用上方「修改密码」</span>`
-                : `<button class="btn btn-danger" style="padding:3px 8px;font-size:12px" data-action="delete-web-user" data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">删除账号</button>`
-            }
-          </td>
-        </tr>
-      `,
-    )
-    .join("");
-
-  const memberSelectOptions = board.members
-    .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
-    .join("");
-
-  const adminPanelHtml = isAdmin
-    ? `
-      <div class="card" style="margin-top:20px">
-        <div class="section-head">
-          <h2>🛠️ 家庭成员与 CLI 邀请管理</h2>
-          <form id="title-form" style="display:flex;gap:8px;align-items:center">
-            <input type="text" name="boardTitle" value="${escapeHtml(board.boardTitle)}" placeholder="看板标题" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-subtle);color:var(--text);font-size:13px" />
-            <button type="submit" class="btn" style="padding:6px 11px;font-size:12.5px">保存标题</button>
-          </form>
+  const memberTableContent =
+    sortedMembers.length === 0
+      ? `
+        <div class="empty-pane">
+          <h3>${zh ? "欢迎使用 agy-board 家庭组看板" : "Welcome to agy-board"}</h3>
+          <p style="font-size:12.5px;color:var(--body);margin-bottom:12px">${zh ? "点击右上角「家庭组管理」创建家庭成员，复制生成的入组命令在终端运行即可完成零配置自动同步：" : "Click Family Admin at top-right to create your first member and copy the join command:"}</p>
+          <button class="btn btn-primary" data-action="open-manage">${zh ? "打开家庭组管理创建成员" : "Open Family Admin"}</button>
         </div>
-        <form id="invite-form" class="form-row">
-          <div class="field">
-            <label>成员昵称 *</label>
-            <input type="text" name="name" required maxlength="40" placeholder="例如：小林" />
-          </div>
-          <div class="field">
-            <label>绑定家庭组 Gmail（可选 · 仅存 SHA-256）</label>
-            <input type="email" name="email" placeholder="member@gmail.com" />
-          </div>
-          <div class="field" style="max-width:150px">
-            <label>角色</label>
-            <select name="role">
-              <option value="member" selected>成员 (member)</option>
-              <option value="admin">管理员 (admin)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>网页登录用户名（可选）</label>
-            <input type="text" name="webUsername" maxlength="32" placeholder="例如：xiaolin" />
-          </div>
-          <div class="field">
-            <label>网页初始密码（可选，>=8位）</label>
-            <input type="password" name="webPassword" minlength="8" maxlength="128" placeholder="留空则仅用 CLI open 登录" />
-          </div>
-          <button type="submit" class="btn btn-primary">创建成员并生成入组命令</button>
-        </form>
-        ${latestInviteHtml}
-      </div>
-
-      <div class="card" style="margin-top:16px">
-        <div class="section-head">
-          <h2>🔐 网页登录账号与密码管理</h2>
-          <span style="font-size:12px;color:var(--text-muted)">输入已有用户名提交可直接重置该账号密码</span>
-        </div>
-        <form id="web-user-form" class="form-row" style="margin-bottom:14px">
-          <div class="field">
-            <label>登录用户名 *</label>
-            <input type="text" name="username" required minlength="2" maxlength="32" placeholder="新用户名或待重置用户名" />
-          </div>
-          <div class="field">
-            <label>新密码 *（至少 8 位）</label>
-            <input type="password" name="password" required minlength="8" maxlength="128" placeholder="输入至少 8 位密码" />
-          </div>
-          <div class="field" style="max-width:150px">
-            <label>权限角色</label>
-            <select name="role">
-              <option value="member" selected>成员只读看板</option>
-              <option value="admin">管理员</option>
-            </select>
-          </div>
-          <div class="field" style="max-width:180px">
-            <label>关联成员（可选）</label>
-            <select name="memberId">
-              <option value="">不关联特定成员</option>
-              ${memberSelectOptions}
-            </select>
-          </div>
-          <button type="submit" class="btn btn-primary">新增 / 重置密码</button>
-        </form>
-        ${
-          state.webUsers.length > 0
-            ? `<div class="table-wrap">
-                 <table>
-                   <thead>
-                     <tr>
-                       <th>网页登录用户名</th>
-                       <th>角色</th>
-                       <th>关联家庭成员</th>
-                       <th>操作</th>
-                     </tr>
-                   </thead>
-                   <tbody>${webUsersRowsHtml}</tbody>
-                 </table>
-               </div>`
-            : ""
-        }
-      </div>
-    `
-    : "";
-
-  const passwordModalHtml = state.showPasswordModal
-    ? `
-      <div class="card" style="margin-bottom:20px;border-color:var(--accent)">
-        <div class="section-head">
-          <h2>🔒 修改当前账号 (${escapeHtml(board.viewer.username)}) 登录密码</h2>
-          <button class="btn" data-action="toggle-password-modal">取消</button>
-        </div>
-        <form id="password-form" class="form-row">
-          <div class="field">
-            <label>当前密码 *</label>
-            <input type="password" name="currentPassword" required autocomplete="current-password" />
-          </div>
-          <div class="field">
-            <label>新密码 *（至少 8 位）</label>
-            <input type="password" name="newPassword" required minlength="8" maxlength="128" autocomplete="new-password" />
-          </div>
-          <div class="field">
-            <label>确认新密码 *</label>
-            <input type="password" name="confirmPassword" required minlength="8" maxlength="128" autocomplete="new-password" />
-          </div>
-          <button type="submit" class="btn btn-primary">更新密码</button>
-        </form>
-      </div>
-    `
-    : "";
-
-  const viewerLabel =
-    board.viewer.username ||
-    board.viewer.memberName ||
-    (board.viewer.scope === "admin" ? "管理员" : "成员");
-
-  return `
-    <div class="container">
-      <header class="topbar">
-        <div class="brand">
-          <div class="brand-logo">AG</div>
-          <div>
-            <h1>${escapeHtml(board.boardTitle)}</h1>
-            <div class="brand-sub">
-              <span>100% Google ToS 合规 · 无主号共享池单调共识</span>
-              ${board.sharedQuota.planTier ? `<span class="pill tier">${escapeHtml(board.sharedQuota.planTier)}</span>` : ""}
-              ${board.sharedQuota.observedAt ? `<span>额度更新于 ${formatRelativeAgo(board.sharedQuota.observedAt, now)}</span>` : ""}
-            </div>
-          </div>
-        </div>
-        <div class="toolbar">
-          <div class="seg-group">
-            <button class="seg-btn ${state.period === "today" ? "active" : ""}" data-period="today">今日 (24h)</button>
-            <button class="seg-btn ${state.period === "7d" ? "active" : ""}" data-period="7d">近 7 天</button>
-            <button class="seg-btn ${state.period === "30d" ? "active" : ""}" data-period="30d">近 30 天</button>
-          </div>
-          <button class="btn" data-action="refresh" title="刷新实时看板">${state.loading ? "刷新中..." : "⟳ 刷新"}</button>
-          <button class="btn" data-action="toggle-theme" title="切换亮/暗色主题">${state.theme === "dark" ? "☀ 亮色" : "☾ 暗色"}</button>
-          ${board.viewer.username ? `<button class="btn" data-action="toggle-password-modal">🔒 修改密码</button>` : ""}
-          <button class="btn" data-action="logout">退出 (${escapeHtml(viewerLabel)})</button>
-        </div>
-      </header>
-
-      ${state.error ? `<div class="card" style="margin-bottom:16px;border-color:var(--danger);color:var(--danger)">⚠️ ${escapeHtml(state.error)}</div>` : ""}
-      ${passwordModalHtml}
-      ${!isAdmin && state.latestInvite ? latestInviteHtml : ""}
-
-      <section class="kpi-grid">
-        <div class="card">
-          <div class="kpi-label">家庭组成员 (${periodLabel})</div>
-          <div class="kpi-value">${board.summary.onlineCount} / ${board.summary.memberCount} <span style="font-size:13px;font-weight:500;color:var(--text-muted)">在线 (上限 6 人)</span></div>
-          <div class="kpi-sub">账号密码保护已启用 · 邮箱零明文</div>
-        </div>
-        <div class="card">
-          <div class="kpi-label">${periodLabel}总 Tokens</div>
-          <div class="kpi-value">${formatTokens(board.summary.totalTokens)}</div>
-          <div class="kpi-sub">累计 ${board.summary.totalSteps.toLocaleString()} 个计费对话步骤</div>
-        </div>
-        <div class="card">
-          <div class="kpi-label">${periodLabel}参考 API 等值成本</div>
-          <div class="kpi-value">${formatUsd(board.summary.totalUsd)}</div>
-          <div class="kpi-sub">仅用于家庭组内部公平比例对账</div>
-        </div>
-      </section>
-
-      <div class="section-head">
-        <h2>⚡ 官方 4 大共享额度池实时余量与周期掉点分摊</h2>
-        <span style="font-size:12px;color:var(--text-muted)">基于 <code>agy usage --json</code> + <code>statusLine</code> · ±10m 同周期单调共识</span>
-      </div>
-      <section class="pools-grid">
-        ${board.sharedQuota.pools.map((p) => renderPoolCard(p, now)).join("")}
-      </section>
-
-      <section class="grid-2col">
-        <div class="card">
-          <div class="section-head">
-            <h2>📈 用量与参考美金趋势</h2>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <div class="seg-group">
-                <button class="seg-btn ${state.trendGranularity === "hourly" ? "active" : ""}" data-granularity="hourly">小时 (24h)</button>
-                <button class="seg-btn ${state.trendGranularity === "daily" ? "active" : ""}" data-granularity="daily">日 (14d)</button>
-                <button class="seg-btn ${state.trendGranularity === "weekly" ? "active" : ""}" data-granularity="weekly">周 (4w)</button>
-              </div>
-              <div class="seg-group">
-                <button class="seg-btn ${state.trendMetric === "tokens" ? "active" : ""}" data-metric="tokens">Tokens</button>
-                <button class="seg-btn ${state.trendMetric === "usd" ? "active" : ""}" data-metric="usd">参考 $USD</button>
-              </div>
-            </div>
-          </div>
-          ${renderTrendChart(trendSeries, state.trendMetric)}
-          <div style="display:flex;gap:16px;margin-top:10px;font-size:12px;color:var(--text-muted)">
-            <span><i class="dot" style="background:var(--gemini)"></i>Gemini 模型池</span>
-            <span><i class="dot" style="background:var(--third-party)"></i>Claude & GPT 模型池</span>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="section-head">
-            <h2>🧩 模型消耗分布 (${periodLabel})</h2>
-          </div>
-          ${modelsHtml}
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="section-head">
-          <h2>👥 家庭成员对账明细 (${periodLabel})</h2>
-          <span style="font-size:12px;color:var(--text-muted)">单调只增保护已启用（清理本地旧会话不丢历史账）</span>
-        </div>
+      `
+      : `
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>成员</th>
-                <th>在线与账号校验</th>
-                <th>周期消耗占比</th>
-                <th class="num">Tokens (入/出/缓存)</th>
-                <th class="num">步骤数</th>
-                <th class="num">参考等值美金</th>
-                ${isAdmin ? `<th>管理</th>` : ""}
+                <th>${zh ? "家庭成员" : "Member"}</th>
+                <th class="sortable ${state.sortBy === "drop" ? "active-sort" : ""}" data-sort="drop">${zh ? "分配份额与进度" : "Allocation & Drop"}${state.sortBy === "drop" ? `<span class="sort-ind">↓</span>` : ""}</th>
+                <th class="r sortable ${state.sortBy === "share" ? "active-sort" : ""}" data-sort="share">${zh ? "已上报用量占比" : "Usage Share"}${state.sortBy === "share" ? `<span class="sort-ind">↓</span>` : ""}</th>
+                <th class="r sortable ${state.sortBy === "tokens" ? "active-sort" : ""}" data-sort="tokens">${zh ? "Tokens / 轮次" : "Tokens / Turns"}${state.sortBy === "tokens" ? `<span class="sort-ind">↓</span>` : ""}</th>
+                <th class="c">${zh ? "主要模型与端" : "Top Model & Surface"}</th>
               </tr>
             </thead>
             <tbody>
-              ${membersRowsHtml}
+              ${sortedMembers
+                .map((m) => {
+                  const expanded = state.expandedMembers.has(m.id);
+                  const isMe = board.viewer.memberId === m.id;
+                  const primaryDev = m.devices[0];
+                  const progressRatio =
+                    m.allocatedPct > 0
+                      ? Math.min(100, (m.sharePct / m.allocatedPct) * 100)
+                      : m.sharePct;
+                  const meterTone =
+                    m.sharePct > m.allocatedPct * 1.25
+                      ? "over"
+                      : m.sharePct > m.allocatedPct * 0.95
+                        ? "warn"
+                        : "ok";
+
+                  const acctPill =
+                    m.accountStatus === "mismatch"
+                      ? `<span class="ntag ntag-warn">${zh ? "非家庭组号 · 免计" : "Non-family · Excluded"}</span>`
+                      : "";
+
+                  const emailSpan = m.emailHint
+                    ? `<span style="color:var(--body)">${m.accountStatus === "verified" ? `<span style="color:var(--good)">✓</span> ` : ""}${escapeHtml(m.emailHint)}</span>`
+                    : "";
+
+                  const surfLabel =
+                    m.totalTokens === 0
+                      ? "—"
+                      : m.desktopPct >= m.cliPct
+                        ? `IDE ${m.desktopPct.toFixed(0)}%`
+                        : `CLI ${m.cliPct.toFixed(0)}%`;
+
+                  return `
+                    <tr class="member-row ${isMe ? "is-me" : ""} ${expanded ? "is-expanded" : ""}" data-toggle-member="${escapeHtml(m.id)}">
+                      <td>
+                        <div class="member-cell">
+                          <span class="toggle-tri ${expanded ? "open" : ""}">▸</span>
+                          <div>
+                            <div class="member-name-row">
+                              <i class="dot" style="background:${escapeHtml(m.color)}"></i>
+                              <span class="member-name">${escapeHtml(m.name)}</span>
+                              ${m.role === "admin" ? `<span class="ntag ntag-gray">${zh ? "管理员" : "Admin"}</span>` : ""}
+                              ${isMe ? `<span class="ntag ntag-tier">${zh ? "我" : "Me"}</span>` : ""}
+                              ${m.lastClientVersion ? `<span class="ntag ntag-ver">CLI v${escapeHtml(m.lastClientVersion)}</span>` : ""}
+                            </div>
+                            ${acctPill ? `<div style="margin-top:4px">${acctPill}</div>` : ""}
+                            <div class="member-sub">
+                              <span><i class="live-dot ${m.online ? "on" : "off"}"></i> ${m.online ? (zh ? "在线" : "Online") : zh ? "离线" : "Offline"} ${formatRelativeAgo(m.lastSeenAt, now, state.lang)}</span>
+                              ${emailSpan}
+                            </div>
+                            ${
+                              primaryDev
+                                ? `<div class="member-dev-row">
+                                     <span class="dev-tag-chip">${escapeHtml(primaryDev.tag)}</span>
+                                     <span style="color:var(--body);font-weight:500">${escapeHtml(primaryDev.platform)}</span>
+                                     <span class="dev-cnt-chip">${m.devices.length} ${zh ? "台" : "dev"}</span>
+                                   </div>`
+                                : ""
+                            }
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <div class="meter-box">
+                          <div class="meter-top">
+                            <span class="mono" style="font-weight:600">${zh ? "周分摊" : "Wk drop"} ${m.weeklyPoolDropSharePct > 0 ? `-${m.weeklyPoolDropSharePct.toFixed(1)}%` : "0%"}</span>
+                            <span style="color:var(--muted);font-size:11px">${zh ? "均分" : "Share"} ${m.allocatedPct.toFixed(0)}%</span>
+                          </div>
+                          <div class="meter-track">
+                            <div class="meter-fill ${meterTone}" style="width:${progressRatio.toFixed(1)}%"></div>
+                          </div>
+                        </div>
+                      </td>
+                      <td class="r">
+                        <div class="spend-cell">${m.sharePct.toFixed(1)}%</div>
+                        <div class="sub-cell mono">${zh ? "参考" : "Est."} ${formatUsd(m.estUsd)}</div>
+                      </td>
+                      <td class="r">
+                        <div class="spend-cell">${formatTokens(m.totalTokens)}</div>
+                        <div class="sub-cell mono">${m.steps} ${zh ? "轮" : "turns"}${m.totalTokens > 0 ? ` · ${m.cacheHitPct.toFixed(1)}% ${zh ? "缓存" : "cache"}` : ""}</div>
+                      </td>
+                      <td class="c">
+                        <div style="font-size:12.5px;font-weight:500;color:var(--ink)">${m.topModel ? `${escapeHtml(m.topModel.label)}${m.models.length > 1 ? ` <span class="mono" style="font-size:11px;color:var(--muted)">${m.topModel.sharePct.toFixed(0)}%</span>` : ""}` : "—"}</div>
+                        <div class="sub-cell mono">${surfLabel}</div>
+                      </td>
+                    </tr>
+                    ${
+                      expanded
+                        ? `<tr class="detail-row"><td colspan="5">${renderExpandedMemberDetail(m, board, now, zh)}</td></tr>`
+                        : ""
+                    }
+                  `;
+                })
+                .join("")}
             </tbody>
           </table>
         </div>
-      </section>
+      `;
 
-      ${adminPanelHtml}
+  // Right Column: Models + Pastel Token Composition Strip
+  const modelsListHtml =
+    board.models.length === 0
+      ? `<div style="font-size:12px;color:var(--muted);padding:12px 0">${zh ? "当前窗口暂无模型消耗数据" : "No model usage in this window"}</div>`
+      : board.models
+          .slice(0, 5)
+          .map((mod, idx) => {
+            const c = MODEL_COLORS[idx % MODEL_COLORS.length]!;
+            return `
+              <div>
+                <div class="model-row">
+                  <span class="model-name"><i class="dot" style="background:${c}"></i>${escapeHtml(mod.label)}</span>
+                  <span class="mono" style="font-weight:600">${mod.sharePct.toFixed(1)}% <span style="color:var(--muted);font-weight:400">(${formatUsd(mod.estUsd)})</span></span>
+                </div>
+                <div class="meter-track" style="height:4px">
+                  <div class="meter-fill" style="width:${Math.max(2, Math.min(100, mod.sharePct))}%;background:${c}"></div>
+                </div>
+                <div class="model-meta">
+                  <span>${formatTokens(mod.tokens)} · ${mod.steps} ${zh ? "轮" : "turns"}</span>
+                  <span>${escapeHtml(mod.rateLabel)}</span>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+  const s = board.summary;
+  const tokPartsSum = Math.max(1, s.cacheReadTokens + s.inputTokens + s.outputTokens + s.thinkingTokens);
+  const pCache = (s.cacheReadTokens / tokPartsSum) * 100;
+  const pInput = (s.inputTokens / tokPartsSum) * 100;
+  const pOut = (s.outputTokens / tokPartsSum) * 100;
+  const pThink = (s.thinkingTokens / tokPartsSum) * 100;
+
+  const periodTitle =
+    state.period === "today"
+      ? zh
+        ? "今日家庭组总用量"
+        : "Today's Family Usage"
+      : state.period === "7d"
+        ? zh
+          ? "近 7 天家庭组总用量"
+          : "7-Day Family Usage"
+        : zh
+          ? "近 30 天家庭组总用量"
+          : "30-Day Family Usage";
+
+  const trendSeries = board.trends[state.trendGranularity];
+
+  return `
+    <div class="app-frame">
+      <header class="topbar">
+        <div class="brand-cluster">
+          <span class="brand-mark">${BRAND_MARK_SVG}</span>
+          <span class="brand-title">${escapeHtml(board.boardTitle)}</span>
+          <span class="version-pill">v${escapeHtml(board.serverVersion)}</span>
+          <div class="sync-pill">
+            <span class="sync-dot ${state.loading ? "fetching" : state.refreshSec === 0 ? "paused" : ""}"></span>
+            <span>${escapeHtml(state.lastSyncedClock || "--:--:--")}</span>
+            <span style="opacity:0.4">·</span>
+            <select class="sync-select" id="refresh-interval-select" aria-label="自动刷新间隔">
+              <option value="15" ${state.refreshSec === 15 ? "selected" : ""}>15s</option>
+              <option value="30" ${state.refreshSec === 30 ? "selected" : ""}>30s</option>
+              <option value="60" ${state.refreshSec === 60 ? "selected" : ""}>60s</option>
+              <option value="0" ${state.refreshSec === 0 ? "selected" : ""}>${zh ? "暂停" : "Off"}</option>
+            </select>
+            <button class="icon-refresh ${state.loading ? "spinning" : ""}" data-action="refresh" title="${zh ? "立即刷新" : "Refresh now"}">${REFRESH_ICON_SVG}</button>
+          </div>
+        </div>
+
+        <div class="header-controls">
+          <div class="seg-group">
+            <button class="${state.period === "today" ? "active" : ""}" data-period="today">${zh ? `今日 · ${todayMd}` : `Today · ${todayMd}`}</button>
+            <button class="${state.period === "7d" ? "active" : ""}" data-period="7d">${zh ? "近 7 天" : "7 Days"}</button>
+            <button class="${state.period === "30d" ? "active" : ""}" data-period="30d">${zh ? "近 30 天" : "30 Days"}</button>
+          </div>
+          <div class="seg-group">
+            <button class="${state.sourceFilter === "all" ? "active" : ""}" data-source="all">${zh ? "全部" : "All"}</button>
+            <button class="${state.sourceFilter === "desktop" ? "active" : ""}" data-source="desktop">${zh ? "桌面 IDE" : "Desktop IDE"}</button>
+            <button class="${state.sourceFilter === "cli" ? "active" : ""}" data-source="cli">CLI</button>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <button class="btn" data-action="open-guide">${zh ? "加入指南" : "Join Guide"}</button>
+          <button class="btn" data-action="export-csv">↓ ${zh ? "导出 CSV" : "Export CSV"}</button>
+          <button class="btn" style="padding:0 8px" data-action="toggle-lang">${zh ? "EN" : "中文"}</button>
+          <button class="btn btn-icon" data-action="toggle-theme" title="${zh ? "切换亮/暗色主题" : "Toggle theme"}">${state.theme === "dark" ? "☀" : "☾"}</button>
+          <a class="btn btn-icon" href="https://github.com/Kosthi/agy-board" target="_blank" rel="noreferrer" title="GitHub">${GITHUB_ICON_SVG}</a>
+          <button class="btn btn-primary" data-action="open-manage">${zh ? "家庭组管理" : "Family Admin"}</button>
+        </div>
+      </header>
+
+      <main class="shell">
+        ${
+          state.latestInvite && !state.showManageModal
+            ? `<div class="invite-box" style="margin-top:0;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+                 <span style="font-size:12.5px">🎉 <strong>${escapeHtml(state.latestInvite.member.name)}</strong> ${zh ? "入组命令已就绪：" : "join command:"} <code class="mono">agy-board join "${escapeHtml(state.latestInvite.inviteUri)}"</code></span>
+                 <div style="display:flex;gap:6px">
+                   <button class="btn btn-sm btn-primary" data-copy="agy-board join &quot;${escapeHtml(state.latestInvite.inviteUri)}&quot;">${zh ? "一键复制" : "Copy"}</button>
+                   <button class="btn btn-sm" data-action="dismiss-invite">✕</button>
+                 </div>
+               </div>`
+            : ""
+        }
+
+        <!-- Row 1: 4 Crisp Hairline KPI Cards -->
+        <section class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span>${zh ? "共享订阅额度" : "Shared Subscription Quota"}</span>
+              <span style="display:inline-flex;align-items:center;gap:5px">
+                ${tierShort ? `<span class="ntag ntag-tier">${escapeHtml(tierShort)}</span>` : ""}
+                <span>${board.sharedQuota.observedAt ? formatRelativeAgo(board.sharedQuota.observedAt, now, state.lang) : zh ? "待同步" : "pending"}</span>
+              </span>
+            </div>
+            <div class="mq-rows">
+              <div class="mq-family-row">
+                <span class="mq-fam-lbl">Gemini</span>
+                ${renderQuotaMiniCell("5h", g5, now)}
+                ${renderQuotaMiniCell(zh ? "周" : "Wk", gw, now)}
+              </div>
+              <div class="mq-family-row">
+                <span class="mq-fam-lbl">Claude</span>
+                ${renderQuotaMiniCell("5h", tp5, now)}
+                ${renderQuotaMiniCell(zh ? "周" : "Wk", tpw, now)}
+              </div>
+            </div>
+            <div class="kpi-sub" style="display:flex;justify-content:space-between;gap:8px">
+              <span class="mono">${escapeHtml(s.consensusAccountLabel || (zh ? "无主号单调共识" : "Masterless consensus"))}</span>
+              <span style="color:${quotaStale ? "var(--warn)" : "var(--muted)"}">${quotaStale ? (zh ? "缓存偏旧 · 待后台刷新" : "Stale · awaiting sync") : zh ? "±10m 周期自动对齐" : "±10m cycle aligned"}</span>
+            </div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span>${periodTitle}</span>
+              <span class="mono" style="font-size:10.5px">${escapeHtml(resetHints.join(" · "))}</span>
+            </div>
+            <div class="kpi-val">${formatTokens(s.totalTokens)} <span style="font-size:17px;color:var(--body)">Tokens</span></div>
+            <div class="kpi-sub mono">${s.totalSteps.toLocaleString()} ${zh ? "轮" : "turns"} · ${zh ? "参考" : "Est."} ${formatUsd(s.totalUsd)}</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span>${zh ? "配额状态" : "Quota Health"}</span>
+              <span class="mono">${zh ? "在线" : "Online"} ${s.onlineCount}/${s.memberCount} (${s.maxMembers})</span>
+            </div>
+            <div>${statusBadge}</div>
+            <div class="kpi-sub">${zh ? "按同模型池上报用量与掉点估算个人份额" : "Proportional attribution by same-family pool drop"}</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span>${zh ? "缓存命中与端侧" : "Cache Hit & Surface"}</span>
+              <span class="mono">IDE ${s.desktopPct.toFixed(0)}% · CLI ${s.cliPct.toFixed(0)}%</span>
+            </div>
+            <div class="kpi-val">${s.cacheHitPct.toFixed(1)}%</div>
+            <div class="kpi-sub mono">${zh ? "省约参考" : "Saved"} ${formatUsd(s.cacheSavedUsd)} · ${zh ? "思考" : "Think"} ${formatTokens(s.thinkingTokens)}</div>
+          </div>
+        </section>
+
+        <!-- Row 2: Two-Pane Workspace Grid -->
+        <section class="workspace-grid">
+          <div class="panel-card">
+            <div class="panel-head">
+              <div class="panel-title-wrap">
+                <h2 class="panel-h2">${zh ? "成员配额与已上报用量" : "Member Quota & Reported Usage"}</h2>
+                <span class="panel-caption">${zh ? `上限 ${s.maxMembers} 人${gw?.resetAt && gw.resetAt > now ? ` · 周额度 ${formatShortCd(gw.resetAt, now)} 后自动重置` : ""}（历史用量单调保留）· 点击成员展开` : `Max ${s.maxMembers} seats · monotonic history preserved · click row to expand`}</span>
+              </div>
+            </div>
+            <div class="ribbon-strip">
+              <div class="ribbon-track">${ribbonSegments}</div>
+              <div class="legend-list">
+                <span style="color:var(--muted)">${zh ? "已上报用量占比" : "Usage Share"}</span>
+                ${ribbonLegend}
+              </div>
+            </div>
+            ${memberTableContent}
+          </div>
+
+          <div class="telemetry-col">
+            <div class="panel-card">
+              <div class="panel-head">
+                <h2 class="panel-h2">${
+                  state.trendGranularity === "hourly"
+                    ? zh
+                      ? "最近 24 小时用量占比节律"
+                      : "24-Hour Usage Rhythm"
+                    : state.trendGranularity === "daily"
+                      ? zh
+                        ? "近 14 日家庭用量走势"
+                        : "14-Day Daily Trend"
+                      : zh
+                        ? "近 4 周家庭用量走势"
+                        : "4-Week Trend"
+                }</h2>
+                <div class="seg-group">
+                  <button class="${state.trendGranularity === "hourly" ? "active" : ""}" data-granularity="hourly">${zh ? "24 小时" : "24h"}</button>
+                  <button class="${state.trendGranularity === "daily" ? "active" : ""}" data-granularity="daily">${zh ? "按日走势" : "Daily"}</button>
+                  <button class="${state.trendGranularity === "weekly" ? "active" : ""}" data-granularity="weekly">${zh ? "按周" : "Weekly"}</button>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div class="svg-wrap">
+                  <div class="chart-tip" id="chart-hover-tip" style="${state.hoveredTrendText ? "" : "display:none"}">${escapeHtml(state.hoveredTrendText)}</div>
+                  ${renderRhythmSvgChart(trendSeries, board.members)}
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-head">
+                <h2 class="panel-h2">${zh ? "模型使用占比" : "Model Mix"}</h2>
+                <span class="panel-caption mono">${zh ? "校准定价" : "Calibrated"} · $/1M In/Out/Cache</span>
+              </div>
+              <div class="panel-body">
+                <div class="model-list">${modelsListHtml}</div>
+                <div class="tok-strip">
+                  <div class="tok-strip-head">
+                    <span style="font-weight:600;color:var(--ink)">${zh ? "Token 构成" : "Token Mix"}</span>
+                    <span class="mono" style="color:var(--good)">${s.cacheHitPct.toFixed(1)}% ${zh ? "缓存命中" : "cache hit"}</span>
+                  </div>
+                  <div class="tok-bar">
+                    ${pCache > 0 ? `<span style="width:${pCache.toFixed(1)}%;background:var(--tl-cache)"></span>` : ""}
+                    ${pInput > 0 ? `<span style="width:${pInput.toFixed(1)}%;background:var(--tl-input)"></span>` : ""}
+                    ${pOut > 0 ? `<span style="width:${pOut.toFixed(1)}%;background:var(--tl-output)"></span>` : ""}
+                    ${pThink > 0 ? `<span style="width:${pThink.toFixed(1)}%;background:var(--tl-think)"></span>` : ""}
+                  </div>
+                  <div class="tok-legend">
+                    <span><i class="dot" style="background:var(--tl-cache)"></i>${zh ? "缓存" : "Cache"} ${formatTokens(s.cacheReadTokens)}</span>
+                    <span><i class="dot" style="background:var(--tl-input)"></i>${zh ? "输入" : "In"} ${formatTokens(s.inputTokens)}</span>
+                    <span><i class="dot" style="background:var(--tl-output)"></i>${zh ? "输出" : "Out"} ${formatTokens(s.outputTokens)}</span>
+                    <span><i class="dot" style="background:var(--tl-think)"></i>${zh ? "思考" : "Think"} ${formatTokens(s.thinkingTokens)}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <footer class="foot">
+          <span>${zh ? "隐私承诺：客户端仅只读扫描本地 SQLite 数值元数据并调用官方 agy usage，绝不上传 Prompt、代码、文件路径或 Google 凭据。" : "Privacy Guarantee: Read-only numeric SQLite scan & official agy usage CLI only. Zero prompts, paths, or Google credentials ever leave your device."}</span>
+          <span class="mono">
+            <a class="foot-link" href="https://github.com/Kosthi/agy-board" target="_blank" rel="noreferrer">GitHub</a> · agy-board v${escapeHtml(board.serverVersion)} · MIT
+          </span>
+        </footer>
+      </main>
+
+      ${renderGuideModal(state)}
+      ${renderManageModal(state, board)}
+      ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ""}
     </div>
-    ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ""}
   `;
 }

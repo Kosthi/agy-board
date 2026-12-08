@@ -4,6 +4,7 @@ import type {
   BoardPeriod,
   CreateMemberResponse,
   SetupAdminResponse,
+  SourceFilter,
   WebUserSummary,
 } from "./types";
 
@@ -84,8 +85,12 @@ export async function logoutSession(): Promise<void> {
   });
 }
 
-export async function fetchBoard(period: BoardPeriod): Promise<BoardPayload> {
-  const res = await fetch(`/api/board?period=${encodeURIComponent(period)}`, {
+export async function fetchBoard(
+  period: BoardPeriod,
+  source: SourceFilter = "all",
+): Promise<BoardPayload> {
+  const qs = new URLSearchParams({ period, source });
+  const res = await fetch(`/api/board?${qs.toString()}`, {
     credentials: "same-origin",
   });
   return parseJsonOrThrow<BoardPayload>(res);

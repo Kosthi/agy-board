@@ -40,7 +40,7 @@ import {
   parseIncomingSubscriptionQuota,
   upsertMemberQuotaAndCycles,
 } from "./quota.js";
-import { buildBoardPayload, normalizePeriod } from "./stats.js";
+import { buildBoardPayload, normalizePeriod, normalizeSourceFilter } from "./stats.js";
 
 export const app = new Hono<{ Bindings: Env }>();
 
@@ -423,10 +423,12 @@ app.get("/api/board", async (c) => {
     return c.json({ ok: false, error: "请先登录账号密码以查看家庭组看板" }, 401);
   }
   const period = normalizePeriod(c.req.query("period"));
+  const sourceFilter = normalizeSourceFilter(c.req.query("source"));
   const payload = await buildBoardPayload({
     db: c.env.DB,
     env: c.env,
     period,
+    sourceFilter,
     auth,
     now,
   });

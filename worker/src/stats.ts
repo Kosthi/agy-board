@@ -7,7 +7,14 @@ import {
   type QuotaPoolCycleRow,
   type UsageBucketRow,
 } from "./db.js";
-import { classifyModelFamily, estimateUsageUsd, type ModelFamily } from "./pricing.js";
+import {
+  classifyModelFamily,
+  estimateCacheSavedUsd,
+  estimateUsageUsd,
+  formatModelDisplayLabel,
+  lookupRate,
+  type ModelFamily,
+} from "./pricing.js";
 import {
   buildSharedQuotaOverview,
   HOUR_MS,
@@ -20,6 +27,22 @@ const DAY_MS = 24 * HOUR_MS;
 const ONLINE_THRESHOLD_MS = 15 * 60_000;
 
 export type BoardPeriod = "today" | "7d" | "30d";
+export type SourceFilter = "all" | "desktop" | "cli";
+
+export interface MemberDeviceRow {
+  member_id: string;
+  device_id: string;
+  platform: string | null;
+  client_version: string | null;
+  first_seen_at: number;
+  last_seen_at: number;
+}
+
+export interface TrendMemberSlice {
+  memberId: string;
+  tokens: number;
+  estUsd: number;
+}
 
 export interface TrendPoint {
   bucketMs: number;
@@ -28,15 +51,33 @@ export interface TrendPoint {
   estUsd: number;
   geminiTokens: number;
   thirdPartyTokens: number;
+  byMember: TrendMemberSlice[];
 }
 
 export interface ModelBreakdownItem {
   model: string;
+  label: string;
   family: ModelFamily;
   tokens: number;
   steps: number;
   estUsd: number;
   sharePct: number;
+  rateLabel: string;
+}
+
+export interface MemberDeviceSummary {
+  tag: string;
+  platform: string;
+  clientVersion: string;
+  lastSeenAt: number;
+}
+
+export interface MemberDailyBar {
+  dayMs: number;
+  label: string;
+  tokens: number;
+  estUsd: number;
+  steps: number;
 }
 
 export interface BoardMemberSummary {
@@ -55,15 +96,26 @@ export interface BoardMemberSummary {
   cacheReadTokens: number;
   thinkingTokens: number;
   totalTokens: number;
+  cacheHitPct: number;
+  desktopPct: number;
+  cliPct: number;
   steps: number;
   estUsd: number;
   sharePct: number;
+  allocatedPct: number;
+  weeklyPoolDropSharePct: number;
+  topModel: { label: string; sharePct: number } | null;
+  devices: MemberDeviceSummary[];
+  models: Array<{ label: string; family: ModelFamily; tokens: number; steps: number; estUsd: number; sharePct: number }>;
+  daily7d: MemberDailyBar[];
 }
 
 export interface BoardPayload {
   ok: true;
   boardTitle: string;
+  serverVersion: string;
   period: BoardPeriod;
+  sourceFilter: SourceFilter;
   generatedAt: number;
   viewer: {
     authenticated: boolean;
@@ -75,9 +127,19 @@ export interface BoardPayload {
   summary: {
     memberCount: number;
     onlineCount: number;
+    maxMembers: number;
     totalTokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    thinkingTokens: number;
+    cacheHitPct: number;
+    cacheSavedUsd: number;
+    desktopPct: number;
+    cliPct: number;
     totalSteps: number;
     totalUsd: number;
+    consensusAccountLabel: string;
   };
   sharedQuota: SharedQuotaOverview;
   members: BoardMemberSummary[];
@@ -92,6 +154,11 @@ export interface BoardPayload {
 export function normalizePeriod(raw: string | undefined): BoardPeriod {
   if (raw === "7d" || raw === "30d") return raw;
   return "today";
+}
+
+export function normalizeSourceFilter(raw: string | undefined): SourceFilter {
+  if (raw === "desktop" || raw === "cli") return raw;
+  return "all";
 }
 
 function periodStartMs(period: BoardPeriod, now: number): number {
@@ -124,24 +191,29 @@ function formatUtcShortHour(ms: number): string {
 
 function formatUtcShortDay(ms: number): string {
   const d = new Date(ms);
-  return `${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  return `${String(d.getUTCMonth() + 1).padStart(2, "0")}/${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+function fmtRateNum(n: number): string {
+  return Number.isInteger(n) ? String(n) : String(round4(n));
 }
 
 export async function buildBoardPayload(params: {
   db: D1Database;
   env: Env;
   period: BoardPeriod;
+  sourceFilter?: SourceFilter;
   auth: AuthContext;
   now?: number;
 }): Promise<BoardPayload> {
   const { db, env, period, auth } = params;
+  const sourceFilter = params.sourceFilter ?? "all";
   const now = params.now ?? Date.now();
   const boardTitle = await getBoardTitle(db, env);
 
-  // Look back 31 days in a single query to cover 30d period, 7d weekly quota cycles, and hourly/daily/weekly trends
   const lookbackStart = Math.floor((now - 31 * DAY_MS) / HOUR_MS) * HOUR_MS;
 
-  const [membersRes, bucketsRes, snapsRes, cyclesRes] = await Promise.all([
+  const [membersRes, bucketsRes, snapsRes, cyclesRes, devicesRes] = await Promise.all([
     db
       .prepare("SELECT * FROM members WHERE active = 1 ORDER BY created_at ASC")
       .all<MemberRow>(),
@@ -149,44 +221,89 @@ export async function buildBoardPayload(params: {
       .prepare("SELECT * FROM usage_buckets WHERE bucket_hour_ms >= ?")
       .bind(lookbackStart)
       .all<UsageBucketRow>(),
-    db.prepare("SELECT * FROM member_quota_snapshots").all<MemberQuotaSnapshotRow>(),
+    db
+      .prepare("SELECT * FROM member_quota_snapshots ORDER BY observed_at DESC")
+      .all<MemberQuotaSnapshotRow>(),
     db.prepare("SELECT * FROM quota_pool_cycles").all<QuotaPoolCycleRow>(),
+    db
+      .prepare("SELECT * FROM member_devices ORDER BY last_seen_at DESC")
+      .all<MemberDeviceRow>(),
   ]);
 
   const members = membersRes.results ?? [];
-  const allBuckets = bucketsRes.results ?? [];
+  const allBucketsUnfiltered = bucketsRes.results ?? [];
   const snapshots = snapsRes.results ?? [];
   const cycles = cyclesRes.results ?? [];
+  const deviceRows = devicesRes.results ?? [];
 
+  // Shared quota consensus always uses full family usage across both surfaces
   const sharedQuota = buildSharedQuotaOverview({
     members,
     snapshots,
     cycles,
-    buckets: allBuckets,
+    buckets: allBucketsUnfiltered,
     now,
   });
 
+  const filteredBuckets =
+    sourceFilter === "all"
+      ? allBucketsUnfiltered
+      : allBucketsUnfiltered.filter((b) =>
+          sourceFilter === "cli" ? b.source === "cli" : b.source !== "cli",
+        );
+
   const activeMemberIds = new Set(members.map((m) => m.id));
   const startMs = periodStartMs(period, now);
+  const curDay = Math.floor(now / DAY_MS) * DAY_MS;
+
+  const devicesByMember = new Map<string, MemberDeviceSummary[]>();
+  for (const d of deviceRows) {
+    if (!activeMemberIds.has(d.member_id)) continue;
+    const list = devicesByMember.get(d.member_id) ?? [];
+    const cleanId = String(d.device_id || "").trim();
+    list.push({
+      tag: cleanId ? `#${cleanId.slice(-4)}` : "#dev",
+      platform: d.platform || "Desktop",
+      clientVersion: d.client_version || "0.1.0",
+      lastSeenAt: Number(d.last_seen_at) || 0,
+    });
+    devicesByMember.set(d.member_id, list);
+  }
 
   interface MemberAcc {
     input: number;
     output: number;
     cacheRead: number;
     thinking: number;
+    desktopTokens: number;
+    cliTokens: number;
     steps: number;
     usd: number;
+    models: Map<string, { label: string; family: ModelFamily; tokens: number; steps: number; usd: number }>;
   }
+
   const accByMember = new Map<string, MemberAcc>();
-  const modelMap = new Map<string, { family: ModelFamily; tokens: number; steps: number; usd: number }>();
+  const member7dMap = new Map<string, Map<number, { tokens: number; usd: number; steps: number }>>();
+  const modelMap = new Map<
+    string,
+    { rawModel: string; label: string; family: ModelFamily; tokens: number; steps: number; usd: number; rateLabel: string }
+  >();
 
   let periodTotalTokens = 0;
+  let periodInputTokens = 0;
+  let periodOutputTokens = 0;
+  let periodCacheReadTokens = 0;
+  let periodThinkingTokens = 0;
+  let periodCacheSavedUsd = 0;
+  let periodDesktopTokens = 0;
+  let periodCliTokens = 0;
   let periodTotalSteps = 0;
   let periodTotalUsd = 0;
 
-  for (const b of allBuckets) {
+  const min7dDay = curDay - 6 * DAY_MS;
+
+  for (const b of filteredBuckets) {
     if (!activeMemberIds.has(b.member_id)) continue;
-    if (b.bucket_hour_ms < startMs || b.bucket_hour_ms > now + HOUR_MS) continue;
 
     const inp = Number(b.input_tokens) || 0;
     const out = Number(b.output_tokens) || 0;
@@ -196,59 +313,158 @@ export async function buildBoardPayload(params: {
     const usd = bucketUsd(b);
     const tok = inp + out + cr;
 
+    // Populate 7-day member mini-chart data regardless of whether `today` is selected
+    const bDay = Math.floor(b.bucket_hour_ms / DAY_MS) * DAY_MS;
+    if (bDay >= min7dDay && bDay <= curDay + DAY_MS) {
+      let dMap = member7dMap.get(b.member_id);
+      if (!dMap) {
+        dMap = new Map();
+        member7dMap.set(b.member_id, dMap);
+      }
+      const curD = dMap.get(bDay) ?? { tokens: 0, usd: 0, steps: 0 };
+      curD.tokens += tok;
+      curD.usd += usd;
+      curD.steps += st;
+      dMap.set(bDay, curD);
+    }
+
+    if (b.bucket_hour_ms < startMs || b.bucket_hour_ms > now + HOUR_MS) continue;
+
+    const isCli = b.source === "cli";
     const mAcc = accByMember.get(b.member_id) ?? {
       input: 0,
       output: 0,
       cacheRead: 0,
       thinking: 0,
+      desktopTokens: 0,
+      cliTokens: 0,
       steps: 0,
       usd: 0,
+      models: new Map(),
     };
     mAcc.input += inp;
     mAcc.output += out;
     mAcc.cacheRead += cr;
     mAcc.thinking += th;
+    if (isCli) mAcc.cliTokens += tok;
+    else mAcc.desktopTokens += tok;
     mAcc.steps += st;
     mAcc.usd += usd;
-    accByMember.set(b.member_id, mAcc);
 
-    periodTotalTokens += tok;
-    periodTotalSteps += st;
-    periodTotalUsd += usd;
-
-    const modKey = b.model || "antigravity-unknown";
-    const mEntry = modelMap.get(modKey) ?? {
-      family: classifyModelFamily(modKey),
+    const dispLabel = formatModelDisplayLabel(b.model || "antigravity-unknown");
+    const fam = classifyModelFamily(b.model || "");
+    const mm = mAcc.models.get(dispLabel) ?? {
+      label: dispLabel,
+      family: fam,
       tokens: 0,
       steps: 0,
       usd: 0,
     };
-    mEntry.tokens += tok;
-    mEntry.steps += st;
-    mEntry.usd += usd;
-    modelMap.set(modKey, mEntry);
+    mm.tokens += tok;
+    mm.steps += st;
+    mm.usd += usd;
+    mAcc.models.set(dispLabel, mm);
+    accByMember.set(b.member_id, mAcc);
+
+    periodTotalTokens += tok;
+    periodInputTokens += inp;
+    periodOutputTokens += out;
+    periodCacheReadTokens += cr;
+    periodThinkingTokens += th;
+    periodCacheSavedUsd += estimateCacheSavedUsd(b.model || "", cr);
+    if (isCli) periodCliTokens += tok;
+    else periodDesktopTokens += tok;
+    periodTotalSteps += st;
+    periodTotalUsd += usd;
+
+    const rate = lookupRate(b.model || "");
+    const rateLabel = `$${fmtRateNum(rate.inputPerM)}/$${fmtRateNum(rate.outputPerM)}/$${fmtRateNum(rate.cacheReadPerM)}`;
+    const gEntry = modelMap.get(dispLabel) ?? {
+      rawModel: b.model || dispLabel,
+      label: dispLabel,
+      family: fam,
+      tokens: 0,
+      steps: 0,
+      usd: 0,
+      rateLabel,
+    };
+    gEntry.tokens += tok;
+    gEntry.steps += st;
+    gEntry.usd += usd;
+    modelMap.set(dispLabel, gEntry);
   }
+
+  // Extract weekly pool attributed drop per member
+  const gwPool = sharedQuota.pools.find((p) => p.pool === "gemini-weekly");
+  const tpwPool = sharedQuota.pools.find((p) => p.pool === "3p-weekly");
+
+  const allocatedPct =
+    members.length > 0 ? round1(100 / members.length) : 100;
 
   let onlineCount = 0;
   const memberRows: BoardMemberSummary[] = members.map((m) => {
-    const acc = accByMember.get(m.id) ?? {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      thinking: 0,
-      steps: 0,
-      usd: 0,
-    };
-    const totalTokens = acc.input + acc.output + acc.cacheRead;
+    const acc = accByMember.get(m.id);
+    const input = acc?.input ?? 0;
+    const output = acc?.output ?? 0;
+    const cacheRead = acc?.cacheRead ?? 0;
+    const thinking = acc?.thinking ?? 0;
+    const desktopTokens = acc?.desktopTokens ?? 0;
+    const cliTokens = acc?.cliTokens ?? 0;
+    const steps = acc?.steps ?? 0;
+    const usd = acc?.usd ?? 0;
+    const totalTokens = input + output + cacheRead;
+    const promptTotal = input + cacheRead;
+    const cacheHitPct = promptTotal > 0 ? round1((cacheRead / promptTotal) * 100) : 0;
+    const surfTotal = desktopTokens + cliTokens;
+    const desktopPct = surfTotal > 0 ? round1((desktopTokens / surfTotal) * 100) : 0;
+    const cliPct = surfTotal > 0 ? round1(100 - desktopPct) : 0;
+
     const online = Boolean(m.last_seen_at && now - Number(m.last_seen_at) <= ONLINE_THRESHOLD_MS);
     if (online) onlineCount += 1;
 
     const ratio =
       periodTotalUsd > 0
-        ? acc.usd / periodTotalUsd
+        ? usd / periodTotalUsd
         : periodTotalTokens > 0
           ? totalTokens / periodTotalTokens
           : 0;
+
+    const mModels = acc
+      ? Array.from(acc.models.values())
+          .map((item) => ({
+            label: item.label,
+            family: item.family,
+            tokens: item.tokens,
+            steps: item.steps,
+            estUsd: round4(item.usd),
+            sharePct: round1(
+              (usd > 0 ? item.usd / usd : totalTokens > 0 ? item.tokens / totalTokens : 0) * 100,
+            ),
+          }))
+          .sort((a, b) => b.estUsd - a.estUsd || b.tokens - a.tokens)
+      : [];
+
+    const topModel = mModels[0]
+      ? { label: mModels[0].label, sharePct: mModels[0].sharePct }
+      : null;
+
+    const gwAttr = gwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
+    const tpwAttr = tpwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
+    const weeklyPoolDropSharePct = round1(Math.max(gwAttr, tpwAttr));
+
+    const dMap = member7dMap.get(m.id);
+    const daily7d: MemberDailyBar[] = [];
+    for (let i = 6; i >= 0; i--) {
+      const dayMs = curDay - i * DAY_MS;
+      const d = dMap?.get(dayMs);
+      daily7d.push({
+        dayMs,
+        label: formatUtcShortDay(dayMs),
+        tokens: d?.tokens ?? 0,
+        estUsd: round4(d?.usd ?? 0),
+        steps: d?.steps ?? 0,
+      });
+    }
 
     return {
       id: m.id,
@@ -261,22 +477,34 @@ export async function buildBoardPayload(params: {
       online,
       lastSeenAt: m.last_seen_at ? Number(m.last_seen_at) : null,
       lastClientVersion: m.last_client_version || null,
-      inputTokens: acc.input,
-      outputTokens: acc.output,
-      cacheReadTokens: acc.cacheRead,
-      thinkingTokens: acc.thinking,
+      inputTokens: input,
+      outputTokens: output,
+      cacheReadTokens: cacheRead,
+      thinkingTokens: thinking,
       totalTokens,
-      steps: acc.steps,
-      estUsd: round4(acc.usd),
+      cacheHitPct,
+      desktopPct,
+      cliPct,
+      steps,
+      estUsd: round4(usd),
       sharePct: round1(ratio * 100),
+      allocatedPct,
+      weeklyPoolDropSharePct,
+      topModel,
+      devices: devicesByMember.get(m.id) ?? [],
+      models: mModels.slice(0, 6),
+      daily7d,
     };
   });
 
-  memberRows.sort((a, b) => b.estUsd - a.estUsd || b.totalTokens - a.totalTokens || a.name.localeCompare(b.name));
+  memberRows.sort(
+    (a, b) => b.estUsd - a.estUsd || b.totalTokens - a.totalTokens || a.name.localeCompare(b.name),
+  );
 
-  const models: ModelBreakdownItem[] = Array.from(modelMap.entries())
-    .map(([model, v]) => ({
-      model,
+  const models: ModelBreakdownItem[] = Array.from(modelMap.values())
+    .map((v) => ({
+      model: v.rawModel,
+      label: v.label,
       family: v.family,
       tokens: v.tokens,
       steps: v.steps,
@@ -288,15 +516,29 @@ export async function buildBoardPayload(params: {
             ? v.tokens / periodTotalTokens
             : 0) * 100,
       ),
+      rateLabel: v.rateLabel,
     }))
     .sort((a, b) => b.estUsd - a.estUsd || b.tokens - a.tokens);
 
-  const trends = buildTrendSeries(allBuckets, activeMemberIds, now);
+  const trends = buildTrendSeries(filteredBuckets, activeMemberIds, now);
+
+  const totalPrompt = periodInputTokens + periodCacheReadTokens;
+  const cacheHitPct = totalPrompt > 0 ? round1((periodCacheReadTokens / totalPrompt) * 100) : 0;
+  const surfSum = periodDesktopTokens + periodCliTokens;
+  const desktopPct = surfSum > 0 ? round1((periodDesktopTokens / surfSum) * 100) : 0;
+  const cliPct = surfSum > 0 ? round1(100 - desktopPct) : 0;
+
+  const latestLabelSnap = snapshots.find(
+    (s) => activeMemberIds.has(s.member_id) && s.account_label?.trim(),
+  );
+  const consensusAccountLabel = latestLabelSnap?.account_label?.trim() || "";
 
   return {
     ok: true,
     boardTitle,
+    serverVersion: "0.1.0",
     period,
+    sourceFilter,
     generatedAt: now,
     viewer: {
       authenticated: auth.authenticated,
@@ -308,9 +550,19 @@ export async function buildBoardPayload(params: {
     summary: {
       memberCount: members.length,
       onlineCount,
+      maxMembers: 6,
       totalTokens: periodTotalTokens,
+      inputTokens: periodInputTokens,
+      outputTokens: periodOutputTokens,
+      cacheReadTokens: periodCacheReadTokens,
+      thinkingTokens: periodThinkingTokens,
+      cacheHitPct,
+      cacheSavedUsd: round4(periodCacheSavedUsd),
+      desktopPct,
+      cliPct,
       totalSteps: periodTotalSteps,
       totalUsd: round4(periodTotalUsd),
+      consensusAccountLabel,
     },
     sharedQuota,
     members: memberRows,
@@ -320,56 +572,60 @@ export async function buildBoardPayload(params: {
 }
 
 function buildTrendSeries(
-  allBuckets: readonly UsageBucketRow[],
+  buckets: readonly UsageBucketRow[],
   activeMemberIds: ReadonlySet<string>,
   now: number,
 ): { hourly: TrendPoint[]; daily: TrendPoint[]; weekly: TrendPoint[] } {
   const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
   const curDay = Math.floor(now / DAY_MS) * DAY_MS;
 
-  const hourlyMap = new Map<number, TrendPoint>();
-  for (let i = 23; i >= 0; i--) {
-    const h = curHour - i * HOUR_MS;
-    hourlyMap.set(h, {
-      bucketMs: h,
-      label: formatUtcShortHour(h),
-      tokens: 0,
-      estUsd: 0,
-      geminiTokens: 0,
-      thirdPartyTokens: 0,
-    });
+  interface MutablePoint extends Omit<TrendPoint, "byMember"> {
+    memberMap: Map<string, { tokens: number; estUsd: number }>;
   }
 
-  const dailyMap = new Map<number, TrendPoint>();
+  const makePoint = (bucketMs: number, label: string): MutablePoint => ({
+    bucketMs,
+    label,
+    tokens: 0,
+    estUsd: 0,
+    geminiTokens: 0,
+    thirdPartyTokens: 0,
+    memberMap: new Map(),
+  });
+
+  const hourlyMap = new Map<number, MutablePoint>();
+  for (let i = 23; i >= 0; i--) {
+    const h = curHour - i * HOUR_MS;
+    hourlyMap.set(h, makePoint(h, formatUtcShortHour(h)));
+  }
+
+  const dailyMap = new Map<number, MutablePoint>();
   for (let i = 13; i >= 0; i--) {
     const d = curDay - i * DAY_MS;
-    dailyMap.set(d, {
-      bucketMs: d,
-      label: formatUtcShortDay(d),
-      tokens: 0,
-      estUsd: 0,
-      geminiTokens: 0,
-      thirdPartyTokens: 0,
-    });
+    dailyMap.set(d, makePoint(d, formatUtcShortDay(d)));
   }
 
   const weekMs = 7 * DAY_MS;
   const weeklyStarts: number[] = [];
-  const weeklyMap = new Map<number, TrendPoint>();
+  const weeklyMap = new Map<number, MutablePoint>();
   for (let i = 3; i >= 0; i--) {
     const w = curDay - (i * 7 + 6) * DAY_MS;
     weeklyStarts.push(w);
-    weeklyMap.set(w, {
-      bucketMs: w,
-      label: `${formatUtcShortDay(w)}~`,
-      tokens: 0,
-      estUsd: 0,
-      geminiTokens: 0,
-      thirdPartyTokens: 0,
-    });
+    weeklyMap.set(w, makePoint(w, `${formatUtcShortDay(w)}~`));
   }
 
-  for (const b of allBuckets) {
+  const addBucket = (pt: MutablePoint, memberId: string, tok: number, usd: number, fam: ModelFamily) => {
+    pt.tokens += tok;
+    pt.estUsd = round4(pt.estUsd + usd);
+    if (fam === "gemini") pt.geminiTokens += tok;
+    else pt.thirdPartyTokens += tok;
+    const m = pt.memberMap.get(memberId) ?? { tokens: 0, estUsd: 0 };
+    m.tokens += tok;
+    m.estUsd = round4(m.estUsd + usd);
+    pt.memberMap.set(memberId, m);
+  };
+
+  for (const b of buckets) {
     if (!activeMemberIds.has(b.member_id)) continue;
     const tok =
       (Number(b.input_tokens) || 0) +
@@ -380,37 +636,33 @@ function buildTrendSeries(
     const fam = classifyModelFamily(b.model);
 
     const hPoint = hourlyMap.get(b.bucket_hour_ms);
-    if (hPoint) {
-      hPoint.tokens += tok;
-      hPoint.estUsd = round4(hPoint.estUsd + usd);
-      if (fam === "gemini") hPoint.geminiTokens += tok;
-      else hPoint.thirdPartyTokens += tok;
-    }
+    if (hPoint) addBucket(hPoint, b.member_id, tok, usd, fam);
 
     const dayKey = Math.floor(b.bucket_hour_ms / DAY_MS) * DAY_MS;
     const dPoint = dailyMap.get(dayKey);
-    if (dPoint) {
-      dPoint.tokens += tok;
-      dPoint.estUsd = round4(dPoint.estUsd + usd);
-      if (fam === "gemini") dPoint.geminiTokens += tok;
-      else dPoint.thirdPartyTokens += tok;
-    }
+    if (dPoint) addBucket(dPoint, b.member_id, tok, usd, fam);
 
     for (const wStart of weeklyStarts) {
       if (b.bucket_hour_ms >= wStart && b.bucket_hour_ms < wStart + weekMs) {
-        const wPoint = weeklyMap.get(wStart)!;
-        wPoint.tokens += tok;
-        wPoint.estUsd = round4(wPoint.estUsd + usd);
-        if (fam === "gemini") wPoint.geminiTokens += tok;
-        else wPoint.thirdPartyTokens += tok;
+        addBucket(weeklyMap.get(wStart)!, b.member_id, tok, usd, fam);
         break;
       }
     }
   }
 
+  const finalize = (m: Map<number, MutablePoint>): TrendPoint[] =>
+    Array.from(m.values()).map(({ memberMap, ...rest }) => ({
+      ...rest,
+      byMember: Array.from(memberMap.entries()).map(([memberId, v]) => ({
+        memberId,
+        tokens: v.tokens,
+        estUsd: v.estUsd,
+      })),
+    }));
+
   return {
-    hourly: Array.from(hourlyMap.values()),
-    daily: Array.from(dailyMap.values()),
-    weekly: Array.from(weeklyMap.values()),
+    hourly: finalize(hourlyMap),
+    daily: finalize(dailyMap),
+    weekly: finalize(weeklyMap),
   };
 }

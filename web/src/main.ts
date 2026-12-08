@@ -13,25 +13,60 @@ import {
   updateBoardTitle,
   upsertWebUser,
 } from "./api";
-import { renderApp, type UiState } from "./render";
+import { renderApp, type LangMode, type UiState } from "./render";
 import "./styles.css";
 import { applyTheme, detectInitialTheme } from "./theme";
-import type { BoardPeriod, TrendGranularity } from "./types";
+import type {
+  AdminTab,
+  BoardPayload,
+  BoardPeriod,
+  GuideOsTab,
+  SortField,
+  SourceFilter,
+  TrendGranularity,
+} from "./types";
 
 const root = document.getElementById("app")!;
+
+function detectDefaultGuideOs(): GuideOsTab {
+  const ua = navigator.userAgent.toLowerCase();
+  if (ua.includes("win")) return "win-x64";
+  if (ua.includes("linux")) return "linux-x64";
+  return "darwin-arm64";
+}
+
+function nowClockText(): string {
+  return new Date().toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+const savedLang = (localStorage.getItem("agy-board-lang") as LangMode | null) || "zh";
+const savedRefresh = Number(localStorage.getItem("agy-board-refresh-sec") ?? "30");
 
 const state: UiState = {
   authStatus: null,
   board: null,
   webUsers: [],
   period: "today",
+  sourceFilter: "all",
   trendGranularity: "hourly",
-  trendMetric: "tokens",
+  sortBy: "share",
+  expandedMembers: new Set<string>(),
+  refreshSec: [0, 15, 30, 60].includes(savedRefresh) ? savedRefresh : 30,
+  lastSyncedClock: "",
+  hoveredTrendText: "",
+  lang: savedLang === "en" ? "en" : "zh",
   theme: detectInitialTheme(),
   loading: false,
   error: null,
   useAdminKeyLogin: false,
-  showPasswordModal: false,
+  showManageModal: false,
+  adminTab: "members",
+  showGuideModal: false,
+  guideOs: detectDefaultGuideOs(),
   latestInvite: null,
   toast: null,
 };
@@ -53,9 +88,24 @@ function paint(): void {
   root.innerHTML = renderApp(state);
 }
 
-async function refreshAll(): Promise<void> {
+let autoRefreshTimer: number | undefined;
+function resetAutoRefreshTimer(): void {
+  if (autoRefreshTimer) {
+    window.clearInterval(autoRefreshTimer);
+    autoRefreshTimer = undefined;
+  }
+  if (state.refreshSec > 0) {
+    autoRefreshTimer = window.setInterval(() => {
+      if (!document.hidden && !state.loading && state.authStatus?.authenticated) {
+        void refreshAll(true);
+      }
+    }, state.refreshSec * 1000);
+  }
+}
+
+async function refreshAll(silent = false): Promise<void> {
   state.loading = true;
-  state.error = null;
+  if (!silent) state.error = null;
   paint();
   try {
     const status = await fetchAuthStatus();
@@ -69,11 +119,12 @@ async function refreshAll(): Promise<void> {
     }
 
     const [board, users] = await Promise.all([
-      fetchBoard(state.period),
+      fetchBoard(state.period, state.sourceFilter),
       status.scope === "admin" ? fetchWebUsers().catch(() => []) : Promise.resolve([]),
     ]);
     state.board = board;
     state.webUsers = users;
+    state.lastSyncedClock = nowClockText();
     document.title = `${board.boardTitle} · agy-board`;
   } catch (err) {
     const status = (err as { status?: number })?.status;
@@ -89,14 +140,113 @@ async function refreshAll(): Promise<void> {
   }
 }
 
+function exportBoardCsv(board: BoardPayload): void {
+  const header = [
+    "Member",
+    "Role",
+    "AccountStatus",
+    "EmailHint",
+    "UsageSharePct",
+    "WeeklyDropSharePct",
+    "TotalTokens",
+    "InputTokens",
+    "OutputTokens",
+    "CacheReadTokens",
+    "ThinkingTokens",
+    "CacheHitPct",
+    "Steps",
+    "EstUsd",
+    "TopModel",
+  ];
+  const esc = (v: unknown) => `"${String(v ?? "").replaceAll('"', '""')}"`;
+  const lines = [
+    header.join(","),
+    ...board.members.map((m) =>
+      [
+        esc(m.name),
+        esc(m.role),
+        esc(m.accountStatus),
+        esc(m.emailHint || ""),
+        m.sharePct.toFixed(1),
+        m.weeklyPoolDropSharePct.toFixed(1),
+        m.totalTokens,
+        m.inputTokens,
+        m.outputTokens,
+        m.cacheReadTokens,
+        m.thinkingTokens,
+        m.cacheHitPct.toFixed(1),
+        m.steps,
+        m.estUsd.toFixed(4),
+        esc(m.topModel?.label || ""),
+      ].join(","),
+    ),
+  ];
+  const blob = new Blob([`\uFEFF${lines.join("\r\n")}\r\n`], {
+    type: "text/csv;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `agy-board-${board.period}-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+// Chart hover tooltip delegation (zero full re-render on mouseover!)
+root.addEventListener("mouseover", (ev) => {
+  const g = (ev.target as Element).closest?.("[data-chart-tip]") as HTMLElement | null;
+  const tipEl = document.getElementById("chart-hover-tip");
+  if (g && tipEl) {
+    const text = g.getAttribute("data-chart-tip") || "";
+    state.hoveredTrendText = text;
+    tipEl.textContent = text;
+    tipEl.style.display = text ? "" : "none";
+  }
+});
+
+root.addEventListener("mouseout", (ev) => {
+  const g = (ev.target as Element).closest?.("[data-chart-tip]");
+  if (g) {
+    const tipEl = document.getElementById("chart-hover-tip");
+    state.hoveredTrendText = "";
+    if (tipEl) tipEl.style.display = "none";
+  }
+});
+
+root.addEventListener("change", (ev) => {
+  const sel = ev.target as HTMLSelectElement;
+  if (sel.id === "refresh-interval-select") {
+    state.refreshSec = Number(sel.value) || 0;
+    localStorage.setItem("agy-board-refresh-sec", String(state.refreshSec));
+    resetAutoRefreshTimer();
+    paint();
+  }
+});
+
 root.addEventListener("click", async (ev) => {
+  const overlayEl = (ev.target as HTMLElement).closest<HTMLElement>("[data-overlay-close]");
+  if (overlayEl && ev.target === overlayEl) {
+    if (overlayEl.dataset.overlayClose === "guide") state.showGuideModal = false;
+    if (overlayEl.dataset.overlayClose === "manage") state.showManageModal = false;
+    paint();
+    return;
+  }
+
   const target = (ev.target as HTMLElement).closest<HTMLElement>(
-    "[data-period],[data-granularity],[data-metric],[data-action],[data-copy]",
+    "[data-period],[data-source],[data-granularity],[data-sort],[data-toggle-member],[data-admin-tab],[data-guide-os],[data-action],[data-copy]",
   );
   if (!target) return;
 
   if (target.dataset.period) {
     state.period = target.dataset.period as BoardPeriod;
+    await refreshAll();
+    return;
+  }
+
+  if (target.dataset.source) {
+    state.sourceFilter = target.dataset.source as SourceFilter;
     await refreshAll();
     return;
   }
@@ -107,17 +257,36 @@ root.addEventListener("click", async (ev) => {
     return;
   }
 
-  if (target.dataset.metric) {
-    state.trendMetric = target.dataset.metric as "tokens" | "usd";
+  if (target.dataset.sort) {
+    state.sortBy = target.dataset.sort as SortField;
+    paint();
+    return;
+  }
+
+  if (target.dataset.toggleMember) {
+    const id = target.dataset.toggleMember;
+    if (state.expandedMembers.has(id)) state.expandedMembers.delete(id);
+    else state.expandedMembers.add(id);
+    paint();
+    return;
+  }
+
+  if (target.dataset.adminTab) {
+    state.adminTab = target.dataset.adminTab as AdminTab;
+    paint();
+    return;
+  }
+
+  if (target.dataset.guideOs) {
+    state.guideOs = target.dataset.guideOs as GuideOsTab;
     paint();
     return;
   }
 
   if (target.dataset.copy) {
-    const text = target.dataset.copy;
     try {
-      await navigator.clipboard.writeText(text);
-      showToast("✅ 已复制一键入组命令到剪贴板");
+      await navigator.clipboard.writeText(target.dataset.copy);
+      showToast(state.lang === "en" ? "Copied to clipboard" : "✅ 已复制到剪贴板");
     } catch {
       showToast("请手动选中命令复制");
     }
@@ -131,19 +300,41 @@ root.addEventListener("click", async (ev) => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     applyTheme(state.theme);
     paint();
+  } else if (action === "toggle-lang") {
+    state.lang = state.lang === "zh" ? "en" : "zh";
+    localStorage.setItem("agy-board-lang", state.lang);
+    paint();
+  } else if (action === "export-csv") {
+    if (state.board) {
+      exportBoardCsv(state.board);
+      showToast(state.lang === "en" ? "CSV exported" : "✅ 已导出对账 CSV");
+    }
+  } else if (action === "open-guide") {
+    state.showGuideModal = true;
+    paint();
+  } else if (action === "close-guide") {
+    state.showGuideModal = false;
+    paint();
+  } else if (action === "open-manage") {
+    state.showManageModal = true;
+    if (state.board?.viewer.scope !== "admin") state.adminTab = "password";
+    paint();
+  } else if (action === "close-manage") {
+    state.showManageModal = false;
+    paint();
+  } else if (action === "dismiss-invite") {
+    state.latestInvite = null;
+    paint();
   } else if (action === "toggle-adminkey-mode") {
     state.useAdminKeyLogin = !state.useAdminKeyLogin;
     state.error = null;
-    paint();
-  } else if (action === "toggle-password-modal") {
-    state.showPasswordModal = !state.showPasswordModal;
     paint();
   } else if (action === "logout") {
     await logoutSession();
     state.board = null;
     state.webUsers = [];
     state.latestInvite = null;
-    state.showPasswordModal = false;
+    state.showManageModal = false;
     showToast("已安全退出登录");
     await refreshAll();
   } else if (action === "rotate-token" && target.dataset.id) {
@@ -157,7 +348,7 @@ root.addEventListener("click", async (ev) => {
           id: target.dataset.id,
           name: member?.name || "成员",
           role: member?.role || "member",
-          color: member?.color || "#3b82f6",
+          color: member?.color || "#f54e00",
           expectedEmailHash: null,
           emailHint: member?.emailHint || null,
         },
@@ -246,9 +437,7 @@ root.addEventListener("submit", async (ev) => {
 
     try {
       state.error = null;
-      await loginWithCredentials(
-        adminKey ? { adminKey } : { username, password },
-      );
+      await loginWithCredentials(adminKey ? { adminKey } : { username, password });
       showToast("✅ 登录成功");
       await refreshAll();
     } catch (err) {
@@ -269,7 +458,7 @@ root.addEventListener("submit", async (ev) => {
 
     try {
       await changeOwnPassword({ currentPassword, newPassword });
-      state.showPasswordModal = false;
+      form.reset();
       showToast("✅ 密码修改成功，旧登录会话已自动失效");
       await refreshAll();
     } catch (err) {
@@ -342,9 +531,13 @@ root.addEventListener("submit", async (ev) => {
   }
 });
 
-void refreshAll();
-window.setInterval(() => {
-  if (!document.hidden && !state.loading && state.authStatus?.authenticated) {
-    void refreshAll();
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && (state.showGuideModal || state.showManageModal)) {
+    state.showGuideModal = false;
+    state.showManageModal = false;
+    paint();
   }
-}, 60_000);
+});
+
+resetAutoRefreshTimer();
+void refreshAll();
