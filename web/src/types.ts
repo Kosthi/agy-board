@@ -1,6 +1,30 @@
 export type BoardPeriod = "today" | "7d" | "30d";
 export type TrendGranularity = "hourly" | "daily" | "weekly";
 
+export interface AuthStatusPayload {
+  ok: boolean;
+  boardTitle: string;
+  initialized: boolean;
+  hasWebUsers: boolean;
+  hasAdminKeyConfigured: boolean;
+  requiresAdminKeyForSetup: boolean;
+  authenticated: boolean;
+  scope: "admin" | "member" | "guest";
+  username: string | null;
+  memberId: string | null;
+  memberName: string | null;
+}
+
+export interface WebUserSummary {
+  id: string;
+  username: string;
+  role: string;
+  memberId: string | null;
+  memberName: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface SharedPoolMemberShare {
   memberId: string;
   memberName: string;
@@ -78,9 +102,9 @@ export interface BoardPayload {
   viewer: {
     authenticated: boolean;
     scope: "admin" | "member" | "guest";
+    username: string | null;
     memberId: string | null;
     memberName: string | null;
-    bootstrapEmpty: boolean;
   };
   summary: {
     memberCount: number;
@@ -110,6 +134,17 @@ export interface CreateMemberResponse {
     expectedEmailHash: string | null;
     emailHint: string | null;
   };
+  webUsername?: string;
   token: string;
   inviteUri: string;
+}
+
+export interface SetupAdminResponse {
+  ok: boolean;
+  username: string;
+  scope: "admin";
+  boardTitle: string;
+  member?: CreateMemberResponse["member"];
+  token?: string;
+  inviteUri?: string;
 }

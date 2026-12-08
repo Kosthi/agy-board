@@ -88,6 +88,25 @@ CREATE TABLE IF NOT EXISTS quota_pool_cycles (
   observed_at INTEGER NOT NULL
 );
 
+-- Web 账号密码认证表（PBKDF2-HMAC-SHA256 + 随机盐）
+CREATE TABLE IF NOT EXISTS web_users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
+  member_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- Web 登录防暴力破解限流表
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  bucket_key TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  locked_until INTEGER,
+  updated_at INTEGER NOT NULL
+);
+
 -- Web 免密登录一次性票据 (`agy-board open`)
 CREATE TABLE IF NOT EXISTS web_tickets (
   ticket_hash TEXT PRIMARY KEY,
@@ -103,6 +122,7 @@ CREATE INDEX IF NOT EXISTS idx_web_tickets_expires
 -- Web HttpOnly 会话 Cookie
 CREATE TABLE IF NOT EXISTS web_sessions (
   session_hash TEXT PRIMARY KEY,
+  user_id TEXT,
   member_id TEXT,
   scope TEXT NOT NULL DEFAULT 'member',
   expires_at INTEGER NOT NULL,

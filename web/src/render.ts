@@ -1,22 +1,27 @@
 import type { ThemeMode } from "./theme";
 import type {
+  AuthStatusPayload,
   BoardPayload,
   BoardPeriod,
   CreateMemberResponse,
   SharedPoolStatus,
   TrendGranularity,
   TrendPoint,
+  WebUserSummary,
 } from "./types";
 
 export interface UiState {
+  authStatus: AuthStatusPayload | null;
   board: BoardPayload | null;
+  webUsers: WebUserSummary[];
   period: BoardPeriod;
   trendGranularity: TrendGranularity;
   trendMetric: "tokens" | "usd";
   theme: ThemeMode;
   loading: boolean;
   error: string | null;
-  showLoginModal: boolean;
+  useAdminKeyLogin: boolean;
+  showPasswordModal: boolean;
   latestInvite: CreateMemberResponse | null;
   toast: string | null;
 }
@@ -64,6 +69,124 @@ export function formatRelativeAgo(ts: number | null, now: number): string {
   return `${Math.floor(hr / 24)} 天前`;
 }
 
+function renderSetupScreen(state: UiState, status: AuthStatusPayload): string {
+  return `
+    <div class="auth-shell">
+      <div class="auth-card" style="max-width:500px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div class="brand">
+            <div class="brand-logo">AG</div>
+            <div>
+              <h1 style="font-size:18px;margin:0">首次部署安全初始化</h1>
+              <div style="font-size:12px;color:var(--text-muted)">设置管理员登录账号与密码（PBKDF2 加密存储）</div>
+            </div>
+          </div>
+          <button class="btn" data-action="toggle-theme">${state.theme === "dark" ? "☀" : "☾"}</button>
+        </div>
+
+        ${state.error ? `<div style="margin-top:14px;padding:10px 12px;border-radius:9px;background:rgba(239,68,68,0.1);color:var(--danger);font-size:13px">⚠️ ${escapeHtml(state.error)}</div>` : ""}
+
+        <form id="setup-form" class="auth-stack">
+          ${
+            status.requiresAdminKeyForSetup
+              ? `<div class="field">
+                   <label>校验 ADMIN_KEY（检测到云端已配置 ADMIN_KEY Secret）*</label>
+                   <input type="password" name="adminKey" required placeholder="输入配置的 ADMIN_KEY" />
+                 </div>`
+              : ""
+          }
+          <div class="field">
+            <label>看板名称</label>
+            <input type="text" name="boardTitle" maxlength="60" value="${escapeHtml(status.boardTitle)}" />
+          </div>
+          <div class="field">
+            <label>管理员登录用户名 *（2~32 位字母/数字/下划线）</label>
+            <input type="text" name="username" required minlength="2" maxlength="32" autocomplete="username" placeholder="例如：admin" />
+          </div>
+          <div class="field">
+            <label>登录密码 *（至少 8 位）</label>
+            <input type="password" name="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位强密码" />
+          </div>
+          <div class="field">
+            <label>确认登录密码 *</label>
+            <input type="password" name="confirmPassword" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="再次输入密码" />
+          </div>
+          <hr class="auth-divider" />
+          <div style="font-size:12px;color:var(--text-muted)">可选：顺便创建你自己的家庭组成员并生成 CLI 入组命令</div>
+          <div class="field">
+            <label>我的成员昵称（可选）</label>
+            <input type="text" name="memberName" maxlength="40" placeholder="例如：Koschei" />
+          </div>
+          <div class="field">
+            <label>绑定我的家庭组 Gmail（可选，服务端仅存 SHA-256 哈希防串账）</label>
+            <input type="email" name="email" placeholder="your-family@gmail.com" />
+          </div>
+          <button type="submit" class="btn btn-primary" style="justify-content:center;padding:10px">
+            完成初始化并登录看板
+          </button>
+        </form>
+      </div>
+      ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ""}
+    </div>
+  `;
+}
+
+function renderLoginScreen(state: UiState, status: AuthStatusPayload): string {
+  const showAdminKeyMode = state.useAdminKeyLogin && status.hasAdminKeyConfigured;
+  return `
+    <div class="auth-shell">
+      <div class="auth-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div class="brand">
+            <div class="brand-logo">AG</div>
+            <div>
+              <h1 style="font-size:18px;margin:0">${escapeHtml(status.boardTitle)}</h1>
+              <div style="font-size:12px;color:var(--text-muted)">受保护的家庭组共享额度看板 · 请登录</div>
+            </div>
+          </div>
+          <button class="btn" data-action="toggle-theme" title="切换亮/暗色主题">${state.theme === "dark" ? "☀" : "☾"}</button>
+        </div>
+
+        ${state.error ? `<div style="margin-top:14px;padding:10px 12px;border-radius:9px;background:rgba(239,68,68,0.1);color:var(--danger);font-size:13px">⚠️ ${escapeHtml(state.error)}</div>` : ""}
+
+        <form id="login-form" class="auth-stack">
+          ${
+            showAdminKeyMode
+              ? `<div class="field">
+                   <label>Cloudflare ADMIN_KEY 应急登录</label>
+                   <input type="password" name="adminKey" required autofocus placeholder="输入 ADMIN_KEY Secret" />
+                 </div>`
+              : `<div class="field">
+                   <label>用户名</label>
+                   <input type="text" name="username" required autofocus autocomplete="username" placeholder="输入登录用户名" />
+                 </div>
+                 <div class="field">
+                   <label>密码</label>
+                   <input type="password" name="password" required autocomplete="current-password" placeholder="输入登录密码" />
+                 </div>`
+          }
+          <button type="submit" class="btn btn-primary" style="justify-content:center;padding:10px">
+            🔒 登录看板
+          </button>
+        </form>
+
+        <hr class="auth-divider" />
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-muted)">
+          <span>已绑定终端也可运行 <code>agy-board open</code> 免密进入</span>
+          ${
+            status.hasAdminKeyConfigured
+              ? `<button class="btn" style="padding:3px 9px;font-size:11.5px" data-action="toggle-adminkey-mode">
+                   ${showAdminKeyMode ? "使用账号密码登录" : "使用 ADMIN_KEY 登录"}
+                 </button>`
+              : ""
+          }
+        </div>
+      </div>
+      ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ""}
+    </div>
+  `;
+}
+
 function renderPoolCard(pool: SharedPoolStatus, now: number): string {
   const pct = pool.remainingPct;
   const hasData = pct !== null;
@@ -76,11 +199,12 @@ function renderPoolCard(pool: SharedPoolStatus, now: number): string {
           ? "var(--warn)"
           : "var(--ok)";
 
-  const activeShares = pool.memberShares.filter((s) => s.attributedDropPct > 0 || s.usageSharePct > 0);
+  const activeShares = pool.memberShares.filter(
+    (s) => s.attributedDropPct > 0 || s.usageSharePct > 0,
+  );
   const segmentsHtml: string[] = [];
 
   if (hasData) {
-    // Member attributed drop segments + remaining available bar
     for (const s of activeShares) {
       if (s.attributedDropPct > 0) {
         segmentsHtml.push(
@@ -167,6 +291,26 @@ function renderTrendChart(points: readonly TrendPoint[], metric: "tokens" | "usd
 }
 
 export function renderApp(state: UiState): string {
+  if (!state.authStatus) {
+    return `
+      <div class="auth-shell">
+        <div class="card" style="padding:36px 48px;text-align:center">
+          ${state.error ? `<p style="color:var(--danger)">❌ ${escapeHtml(state.error)}</p><button class="btn btn-primary" data-action="refresh">重试</button>` : "正在验证安全会话..."}
+        </div>
+      </div>
+    `;
+  }
+
+  // Gate 1: Brand new board -> First-boot admin username + password setup
+  if (!state.authStatus.initialized && !state.authStatus.authenticated) {
+    return renderSetupScreen(state, state.authStatus);
+  }
+
+  // Gate 2: Unauthenticated visitor -> Username + Password Login page
+  if (!state.authStatus.authenticated) {
+    return renderLoginScreen(state, state.authStatus);
+  }
+
   const board = state.board;
   const now = Date.now();
   const periodLabel =
@@ -182,12 +326,12 @@ export function renderApp(state: UiState): string {
     `;
   }
 
-  const isAdmin = board.viewer.scope === "admin" || board.viewer.bootstrapEmpty;
+  const isAdmin = board.viewer.scope === "admin";
   const trendSeries = board.trends[state.trendGranularity];
 
   const membersRowsHtml =
     board.members.length === 0
-      ? `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:28px">暂无家庭成员，请在下方管理台创建第一位成员并复制入组命令。</td></tr>`
+      ? `<tr><td colspan="${isAdmin ? 7 : 6}" style="text-align:center;color:var(--text-muted);padding:28px">暂无家庭成员，请在下方管理台创建第一位成员并复制入组命令。</td></tr>`
       : board.members
           .map((m) => {
             const acctBadge =
@@ -265,7 +409,7 @@ export function renderApp(state: UiState): string {
         return `
           <div class="invite-box">
             <div style="font-weight:700;font-size:13.5px">
-              🎉 已为「${escapeHtml(state.latestInvite.member.name)}」生成专属邀请码（Token 仅本次明文显示，服务端仅存 SHA-256 哈希）：
+              🎉 已为「${escapeHtml(state.latestInvite.member.name)}」生成专属入组凭证${state.latestInvite.webUsername ? `（已同步开通网页登录账号：<code>${escapeHtml(state.latestInvite.webUsername)}</code>）` : ""}：
             </div>
             <div class="code-line">
               <code>${escapeHtml(joinCmd)}</code>
@@ -276,11 +420,34 @@ export function renderApp(state: UiState): string {
       })()
     : "";
 
+  const webUsersRowsHtml = state.webUsers
+    .map(
+      (u) => `
+        <tr>
+          <td><strong>${escapeHtml(u.username)}</strong> ${board.viewer.username === u.username ? `<span class="pill tier">当前登录</span>` : ""}</td>
+          <td><span class="pill">${u.role === "admin" ? "管理员" : "家庭成员"}</span></td>
+          <td>${u.memberName ? escapeHtml(u.memberName) : `<span style="color:var(--text-muted)">仅看板查看</span>`}</td>
+          <td>
+            ${
+              board.viewer.username === u.username
+                ? `<span style="font-size:12px;color:var(--text-muted)">使用上方「修改密码」</span>`
+                : `<button class="btn btn-danger" style="padding:3px 8px;font-size:12px" data-action="delete-web-user" data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">删除账号</button>`
+            }
+          </td>
+        </tr>
+      `,
+    )
+    .join("");
+
+  const memberSelectOptions = board.members
+    .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
+    .join("");
+
   const adminPanelHtml = isAdmin
     ? `
       <div class="card" style="margin-top:20px">
         <div class="section-head">
-          <h2>🛠️ 家庭组管理后台 ${board.viewer.bootstrapEmpty ? `<span class="pill tier">首次启动初始化：创建首个管理员账号</span>` : ""}</h2>
+          <h2>🛠️ 家庭成员与 CLI 邀请管理</h2>
           <form id="title-form" style="display:flex;gap:8px;align-items:center">
             <input type="text" name="boardTitle" value="${escapeHtml(board.boardTitle)}" placeholder="看板标题" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-subtle);color:var(--text);font-size:13px" />
             <button type="submit" class="btn" style="padding:6px 11px;font-size:12.5px">保存标题</button>
@@ -289,43 +456,113 @@ export function renderApp(state: UiState): string {
         <form id="invite-form" class="form-row">
           <div class="field">
             <label>成员昵称 *</label>
-            <input type="text" name="name" required maxlength="40" placeholder="例如：小林 / 姐姐" />
+            <input type="text" name="name" required maxlength="40" placeholder="例如：小林" />
           </div>
           <div class="field">
-            <label>绑定家庭组 Gmail（可选，防串账 · 服务端仅存 SHA-256）</label>
+            <label>绑定家庭组 Gmail（可选 · 仅存 SHA-256）</label>
             <input type="email" name="email" placeholder="member@gmail.com" />
           </div>
-          <div class="field" style="max-width:160px">
+          <div class="field" style="max-width:150px">
             <label>角色</label>
             <select name="role">
-              <option value="member" ${board.viewer.bootstrapEmpty ? "" : "selected"}>家庭成员 (member)</option>
-              <option value="admin" ${board.viewer.bootstrapEmpty ? "selected" : ""}>管理员 (admin)</option>
+              <option value="member" selected>成员 (member)</option>
+              <option value="admin">管理员 (admin)</option>
             </select>
+          </div>
+          <div class="field">
+            <label>网页登录用户名（可选）</label>
+            <input type="text" name="webUsername" maxlength="32" placeholder="例如：xiaolin" />
+          </div>
+          <div class="field">
+            <label>网页初始密码（可选，>=8位）</label>
+            <input type="password" name="webPassword" minlength="8" maxlength="128" placeholder="留空则仅用 CLI open 登录" />
           </div>
           <button type="submit" class="btn btn-primary">创建成员并生成入组命令</button>
         </form>
         ${latestInviteHtml}
       </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="section-head">
+          <h2>🔐 网页登录账号与密码管理</h2>
+          <span style="font-size:12px;color:var(--text-muted)">输入已有用户名提交可直接重置该账号密码</span>
+        </div>
+        <form id="web-user-form" class="form-row" style="margin-bottom:14px">
+          <div class="field">
+            <label>登录用户名 *</label>
+            <input type="text" name="username" required minlength="2" maxlength="32" placeholder="新用户名或待重置用户名" />
+          </div>
+          <div class="field">
+            <label>新密码 *（至少 8 位）</label>
+            <input type="password" name="password" required minlength="8" maxlength="128" placeholder="输入至少 8 位密码" />
+          </div>
+          <div class="field" style="max-width:150px">
+            <label>权限角色</label>
+            <select name="role">
+              <option value="member" selected>成员只读看板</option>
+              <option value="admin">管理员</option>
+            </select>
+          </div>
+          <div class="field" style="max-width:180px">
+            <label>关联成员（可选）</label>
+            <select name="memberId">
+              <option value="">不关联特定成员</option>
+              ${memberSelectOptions}
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary">新增 / 重置密码</button>
+        </form>
+        ${
+          state.webUsers.length > 0
+            ? `<div class="table-wrap">
+                 <table>
+                   <thead>
+                     <tr>
+                       <th>网页登录用户名</th>
+                       <th>角色</th>
+                       <th>关联家庭成员</th>
+                       <th>操作</th>
+                     </tr>
+                   </thead>
+                   <tbody>${webUsersRowsHtml}</tbody>
+                 </table>
+               </div>`
+            : ""
+        }
+      </div>
     `
     : "";
 
-  const loginCardHtml = state.showLoginModal
+  const passwordModalHtml = state.showPasswordModal
     ? `
       <div class="card" style="margin-bottom:20px;border-color:var(--accent)">
         <div class="section-head">
-          <h2>🔑 管理员 / 成员登录</h2>
-          <button class="btn" data-action="toggle-login">关闭</button>
+          <h2>🔒 修改当前账号 (${escapeHtml(board.viewer.username)}) 登录密码</h2>
+          <button class="btn" data-action="toggle-password-modal">取消</button>
         </div>
-        <form id="login-form" class="form-row">
+        <form id="password-form" class="form-row">
           <div class="field">
-            <label>输入 Cloudflare Worker 配置的 ADMIN_KEY 或成员 Token (agm_...)，也可直接在终端运行 <code>agy-board open</code> 免密登录</label>
-            <input type="password" name="secret" required placeholder="ADMIN_KEY 或 agm_..." />
+            <label>当前密码 *</label>
+            <input type="password" name="currentPassword" required autocomplete="current-password" />
           </div>
-          <button type="submit" class="btn btn-primary">登录会话</button>
+          <div class="field">
+            <label>新密码 *（至少 8 位）</label>
+            <input type="password" name="newPassword" required minlength="8" maxlength="128" autocomplete="new-password" />
+          </div>
+          <div class="field">
+            <label>确认新密码 *</label>
+            <input type="password" name="confirmPassword" required minlength="8" maxlength="128" autocomplete="new-password" />
+          </div>
+          <button type="submit" class="btn btn-primary">更新密码</button>
         </form>
       </div>
     `
     : "";
+
+  const viewerLabel =
+    board.viewer.username ||
+    board.viewer.memberName ||
+    (board.viewer.scope === "admin" ? "管理员" : "成员");
 
   return `
     <div class="container">
@@ -349,22 +586,20 @@ export function renderApp(state: UiState): string {
           </div>
           <button class="btn" data-action="refresh" title="刷新实时看板">${state.loading ? "刷新中..." : "⟳ 刷新"}</button>
           <button class="btn" data-action="toggle-theme" title="切换亮/暗色主题">${state.theme === "dark" ? "☀ 亮色" : "☾ 暗色"}</button>
-          ${
-            board.viewer.authenticated
-              ? `<button class="btn" data-action="logout">退出 (${escapeHtml(board.viewer.memberName || (board.viewer.scope === "admin" ? "管理员" : "成员"))})</button>`
-              : `<button class="btn" data-action="toggle-login">🔑 管理登录</button>`
-          }
+          ${board.viewer.username ? `<button class="btn" data-action="toggle-password-modal">🔒 修改密码</button>` : ""}
+          <button class="btn" data-action="logout">退出 (${escapeHtml(viewerLabel)})</button>
         </div>
       </header>
 
       ${state.error ? `<div class="card" style="margin-bottom:16px;border-color:var(--danger);color:var(--danger)">⚠️ ${escapeHtml(state.error)}</div>` : ""}
-      ${loginCardHtml}
+      ${passwordModalHtml}
+      ${!isAdmin && state.latestInvite ? latestInviteHtml : ""}
 
       <section class="kpi-grid">
         <div class="card">
           <div class="kpi-label">家庭组成员 (${periodLabel})</div>
           <div class="kpi-value">${board.summary.onlineCount} / ${board.summary.memberCount} <span style="font-size:13px;font-weight:500;color:var(--text-muted)">在线 (上限 6 人)</span></div>
-          <div class="kpi-sub">明文邮箱零出境 · SHA-256 防串账</div>
+          <div class="kpi-sub">账号密码保护已启用 · 邮箱零明文</div>
         </div>
         <div class="card">
           <div class="kpi-label">${periodLabel}总 Tokens</div>

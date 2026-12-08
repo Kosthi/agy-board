@@ -355,8 +355,23 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     expect(mismatchJson.pausedByAccountMismatch).toBe(true);
     expect(mismatchJson.acceptedBuckets).toBe(0);
 
-    // 6. Query /api/board and verify totals, monotonic retention, and proportional drop_pct attribution!
-    const boardRes = await app.request("https://board.example.com/api/board?period=today", {}, env);
+    // 6. Unauthenticated guest request to /api/board MUST be blocked (401), while authenticated request succeeds!
+    const guestBoardRes = await app.request(
+      "https://board.example.com/api/board?period=today",
+      {},
+      env,
+    );
+    expect(guestBoardRes.status).toBe(401);
+
+    const boardRes = await app.request(
+      "https://board.example.com/api/board?period=today",
+      {
+        headers: {
+          Authorization: `Bearer ${aliceCreated.token}`,
+        },
+      },
+      env,
+    );
     expect(boardRes.status).toBe(200);
     const board = (await boardRes.json()) as {
       summary: { totalUsd: number; totalTokens: number; memberCount: number };
@@ -434,5 +449,136 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
       env,
     );
     expect(replayRes.status).toBe(401);
+  });
+
+  it("supports first-boot PBKDF2 username/password setup, session cookie auth, password rotation, and brute-force rate limiting", async () => {
+    const env: Env = {
+      DB: createMemoryD1(),
+      BOARD_TITLE: "安全加密看板",
+    };
+
+    // 1. Before setup, /api/auth/status reports initialized=false and /api/board returns 401
+    const st0 = await (
+      await app.request("https://board.example.com/api/auth/status", {}, env)
+    ).json<{ initialized: boolean; authenticated: boolean }>();
+    expect(st0.initialized).toBe(false);
+    expect(st0.authenticated).toBe(false);
+
+    const blocked = await app.request("https://board.example.com/api/board", {}, env);
+    expect(blocked.status).toBe(401);
+
+    // 2. First-boot setup creates PBKDF2 admin user + optional family member
+    const setupRes = await app.request(
+      "https://board.example.com/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: "Koschei",
+          password: "StrongPassword!2026",
+          memberName: "Koschei",
+          email: "koschei@gmail.com",
+        }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(200);
+    const setupCookie = setupRes.headers.get("set-cookie")?.split(";")[0] ?? "";
+    expect(setupCookie).toContain("agy_board_session=");
+    const setupJson = await setupRes.json<{ ok: boolean; username: string; inviteUri: string }>();
+    expect(setupJson.username).toBe("koschei");
+    expect(setupJson.inviteUri).toContain("agyboard://join?d=");
+
+    // Second unauthenticated setup attempt is forbidden (403)
+    const replaySetup = await app.request(
+      "https://board.example.com/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "attacker", password: "StrongPassword!2026" }),
+      },
+      env,
+    );
+    expect(replaySetup.status).toBe(403);
+
+    // 3. Session cookie from setup accesses /api/board
+    const authedBoard = await app.request(
+      "https://board.example.com/api/board",
+      { headers: { Cookie: setupCookie } },
+      env,
+    );
+    expect(authedBoard.status).toBe(200);
+
+    // 4. Password rotation invalidates old cookie and issues fresh cookie
+    const pwRes = await app.request(
+      "https://board.example.com/api/auth/password",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: setupCookie,
+        },
+        body: JSON.stringify({
+          currentPassword: "StrongPassword!2026",
+          newPassword: "RotatedPassword#999",
+        }),
+      },
+      env,
+    );
+    expect(pwRes.status).toBe(200);
+    const oldCookieBoard = await app.request(
+      "https://board.example.com/api/board",
+      { headers: { Cookie: setupCookie } },
+      env,
+    );
+    expect(oldCookieBoard.status).toBe(401);
+
+    // 5. Login with new password succeeds
+    const loginOk = await app.request(
+      "https://board.example.com/api/auth/login",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "203.0.113.10",
+        },
+        body: JSON.stringify({
+          username: "koschei",
+          password: "RotatedPassword#999",
+        }),
+      },
+      env,
+    );
+    expect(loginOk.status).toBe(200);
+
+    // 6. Brute-force protection: 5 wrong attempts from an IP trigger 429 lockout on the 6th attempt
+    for (let i = 0; i < 5; i++) {
+      const bad = await app.request(
+        "https://board.example.com/api/auth/login",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": "198.51.100.77",
+          },
+          body: JSON.stringify({ username: "koschei", password: "wrong-password-attempt" }),
+        },
+        env,
+      );
+      expect(bad.status).toBe(401);
+    }
+    const lockedRes = await app.request(
+      "https://board.example.com/api/auth/login",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.77",
+        },
+        body: JSON.stringify({ username: "koschei", password: "RotatedPassword#999" }),
+      },
+      env,
+    );
+    expect(lockedRes.status).toBe(429);
   });
 });

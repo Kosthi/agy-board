@@ -62,6 +62,16 @@ export interface QuotaPoolCycleRow {
   observed_at: number;
 }
 
+export interface WebUserRow {
+  id: string;
+  username: string;
+  password_hash: string;
+  role: string;
+  member_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 const BOOTSTRAPPED = new WeakSet<D1Database>();
 
 export const INIT_STATEMENTS: readonly string[] = [
@@ -137,6 +147,21 @@ export const INIT_STATEMENTS: readonly string[] = [
     started_at INTEGER NOT NULL,
     observed_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS web_users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    member_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    bucket_key TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER,
+    updated_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS web_tickets (
     ticket_hash TEXT PRIMARY KEY,
     member_id TEXT,
@@ -147,6 +172,7 @@ export const INIT_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_web_tickets_expires ON web_tickets (expires_at)`,
   `CREATE TABLE IF NOT EXISTS web_sessions (
     session_hash TEXT PRIMARY KEY,
+    user_id TEXT,
     member_id TEXT,
     scope TEXT NOT NULL DEFAULT 'member',
     expires_at INTEGER NOT NULL,
@@ -159,6 +185,12 @@ export const INIT_STATEMENTS: readonly string[] = [
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (BOOTSTRAPPED.has(db)) return;
   await db.batch(INIT_STATEMENTS.map((sql) => db.prepare(sql)));
+  // Idempotent migration for existing deployments that created web_sessions before user_id was added
+  try {
+    await db.prepare("ALTER TABLE web_sessions ADD COLUMN user_id TEXT").run();
+  } catch {
+    // Column already exists
+  }
   BOOTSTRAPPED.add(db);
 }
 

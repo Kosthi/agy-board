@@ -30,6 +30,10 @@
   - `Stop`：检查本地 60s 节流锁，到期时无窗口 `detached` 派生 `agy-board sync --bg` 并立即返回 `{}`，绝不卡顿对话回合。
 
 ### 3. 精简纯净的 Cloudflare Workers + D1 + Web 看板
+- **强制账号密码登录与多重Web安全防护**：
+  - 未登录访客**无法查看任何看板数据**（`/api/board` 默认强制鉴权拦截）。
+  - 密码采用 **Web Crypto `PBKDF2-HMAC-SHA256`（100,000 次迭代 + 16 字节随机盐 + 常量时间比对）** 加密存储，配合 `HttpOnly` + `SameSite=Lax` 会话 Cookie 与按 IP 哈希的**防暴力破解自动锁定（连续 5 次失败锁定 15 分钟）**。
+  - 支持管理员单独为每位家庭成员开通网页只读登录账号密码，已加入的终端用户也可通过 `agy-board open` 签发一次性短效免密票据进入。
 - **砍掉商业拼车防作弊包袱**：无 `odometer`、无 `session_watermarks`、无 `solo-rate`、无 `integrity_events`、无远程锁号。
 - **单调只增历史保护**：`usage_buckets` 采用 `ON CONFLICT DO UPDATE SET col = MAX(usage_buckets.col, excluded.col)`，成员清理本地旧会话文件绝不冲掉历史统计。
 - **无主号依赖的共享池单调共识**：任何已验证家庭组成员上报的 `agy usage --json` 余量快照按 `reset_time`（±10 分钟容差）自动归入同一重置周期，取周期内单调最新余量，并结合周期掉点 `drop_pct` 与各成员同模型池消耗占比自动计算每人的分摊掉点。
@@ -64,8 +68,9 @@ agy-board/
 
 1. 授权连接 GitHub（Cloudflare 会自动 Fork / 克隆仓库，**自动创建并绑定 `agy-board-db` D1 数据库**，并自动执行 `npm run build` 打包前端看板）。
 2. 部署完成后直接打开生成的 `https://agy-board.<你的子域>.workers.dev` 网址：
-   - Worker 首次访问会自动初始化 D1 数据表；
-   - 若未设置 `ADMIN_KEY`，空看板会自动进入 **「首次启动初始化」** 模式——直接在网页填写你的昵称和家庭组 Gmail（角色默认 `admin`），创建后即自动获得管理员会话并生成一键入组命令 `agy-board join "agyboard://join?d=..."`！（后续也可随时在 Cloudflare Worker 控制台 **Settings -> Variables and Secrets** 中补充 `ADMIN_KEY` Secret）。
+   - Worker 首次访问会自动初始化 D1 数据表，并展示 **「首次部署安全初始化」** 页面；
+   - 在页面中直接设置你的 **管理员登录用户名与强密码**（同时可顺便填写你的成员昵称与家庭组 Gmail），提交后即自动登录管理后台并生成一键入组命令 `agy-board join "agyboard://join?d=..."`；
+   - 初始化完成后该设置入口永久锁定，后续访问网页必须输入**用户名 + 密码**（或通过已绑定的终端执行 `agy-board open`）才可查看看板数据。
 
 ### 方式二：本地 Wrangler CLI 一键部署
 

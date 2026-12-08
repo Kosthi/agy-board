@@ -1,4 +1,11 @@
-import type { BoardPayload, BoardPeriod, CreateMemberResponse } from "./types";
+import type {
+  AuthStatusPayload,
+  BoardPayload,
+  BoardPeriod,
+  CreateMemberResponse,
+  SetupAdminResponse,
+  WebUserSummary,
+} from "./types";
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   const text = await res.text();
@@ -12,28 +19,60 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
     const errMsg =
       (data && typeof data.error === "string" && data.error) ||
       `请求失败 (HTTP ${res.status})`;
-    throw new Error(errMsg);
+    const err = new Error(errMsg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return data as unknown as T;
 }
 
-export async function fetchBoard(period: BoardPeriod): Promise<BoardPayload> {
-  const res = await fetch(`/api/board?period=${encodeURIComponent(period)}`, {
+export async function fetchAuthStatus(): Promise<AuthStatusPayload> {
+  const res = await fetch("/api/auth/status", {
     credentials: "same-origin",
   });
-  return parseJsonOrThrow<BoardPayload>(res);
+  return parseJsonOrThrow<AuthStatusPayload>(res);
 }
 
-export async function loginWithSecret(secret: string): Promise<void> {
-  const trimmed = secret.trim();
-  const payload = trimmed.startsWith("agm_")
-    ? { token: trimmed }
-    : { adminKey: trimmed };
+export async function setupInitialAdmin(input: {
+  username: string;
+  password: string;
+  boardTitle?: string;
+  memberName?: string;
+  email?: string;
+  adminKey?: string;
+}): Promise<SetupAdminResponse> {
+  const res = await fetch("/api/auth/setup", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return parseJsonOrThrow<SetupAdminResponse>(res);
+}
+
+export async function loginWithCredentials(input: {
+  username?: string;
+  password?: string;
+  adminKey?: string;
+}): Promise<void> {
   const res = await fetch("/api/auth/login", {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(input),
+  });
+  await parseJsonOrThrow<{ ok: boolean }>(res);
+}
+
+export async function changeOwnPassword(input: {
+  currentPassword: string;
+  newPassword: string;
+}): Promise<void> {
+  const res = await fetch("/api/auth/password", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
   });
   await parseJsonOrThrow<{ ok: boolean }>(res);
 }
@@ -45,10 +84,19 @@ export async function logoutSession(): Promise<void> {
   });
 }
 
+export async function fetchBoard(period: BoardPeriod): Promise<BoardPayload> {
+  const res = await fetch(`/api/board?period=${encodeURIComponent(period)}`, {
+    credentials: "same-origin",
+  });
+  return parseJsonOrThrow<BoardPayload>(res);
+}
+
 export async function createMember(input: {
   name: string;
   email?: string;
   role: "member" | "admin";
+  webUsername?: string;
+  webPassword?: string;
 }): Promise<CreateMemberResponse> {
   const res = await fetch("/api/admin/members", {
     method: "POST",
@@ -71,6 +119,37 @@ export async function rotateMemberToken(
 
 export async function removeMember(memberId: string): Promise<void> {
   const res = await fetch(`/api/admin/members/${encodeURIComponent(memberId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  await parseJsonOrThrow<{ ok: boolean }>(res);
+}
+
+export async function fetchWebUsers(): Promise<WebUserSummary[]> {
+  const res = await fetch("/api/admin/web-users", {
+    credentials: "same-origin",
+  });
+  const data = await parseJsonOrThrow<{ ok: boolean; users: WebUserSummary[] }>(res);
+  return data.users;
+}
+
+export async function upsertWebUser(input: {
+  username: string;
+  password: string;
+  role: "member" | "admin";
+  memberId?: string;
+}): Promise<{ ok: boolean; updated: boolean; username: string }> {
+  const res = await fetch("/api/admin/web-users", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return parseJsonOrThrow<{ ok: boolean; updated: boolean; username: string }>(res);
+}
+
+export async function deleteWebUser(userId: string): Promise<void> {
+  const res = await fetch(`/api/admin/web-users/${encodeURIComponent(userId)}`, {
     method: "DELETE",
     credentials: "same-origin",
   });

@@ -68,9 +68,9 @@ export interface BoardPayload {
   viewer: {
     authenticated: boolean;
     scope: "admin" | "member" | "guest";
+    username: string | null;
     memberId: string | null;
     memberName: string | null;
-    bootstrapEmpty: boolean;
   };
   summary: {
     memberCount: number;
@@ -301,9 +301,9 @@ export async function buildBoardPayload(params: {
     viewer: {
       authenticated: auth.authenticated,
       scope: auth.scope,
+      username: auth.user?.username ?? null,
       memberId: auth.member?.id ?? null,
       memberName: auth.member?.name ?? null,
-      bootstrapEmpty: members.length === 0 && !(env.ADMIN_KEY?.trim()),
     },
     summary: {
       memberCount: members.length,
