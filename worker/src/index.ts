@@ -860,6 +860,113 @@ app.delete("/api/admin/web-users/:id", async (c) => {
   return c.json({ ok: true });
 });
 
+app.patch("/api/admin/members/:id", async (c) => {
+  const now = Date.now();
+  const auth = await resolveAuth(c, now);
+  if (!auth.authenticated || auth.scope !== "admin") {
+    return c.json({ ok: false, error: "需要管理员权限" }, 403);
+  }
+  const id = c.req.param("id");
+  const member = await c.env.DB.prepare("SELECT * FROM members WHERE id = ? AND active = 1")
+    .bind(id)
+    .first<MemberRow>();
+  if (!member) {
+    return c.json({ ok: false, error: "未找到该成员" }, 404);
+  }
+
+  const body = await c.req
+    .json<Record<string, unknown>>()
+    .catch((): Record<string, unknown> => ({}));
+
+  let nextName = member.name;
+  if (typeof body.name === "string") {
+    const trimmed = body.name.trim().slice(0, 40);
+    if (!trimmed) {
+      return c.json({ ok: false, error: "成员昵称不能为空" }, 400);
+    }
+    nextName = trimmed;
+  }
+
+  let nextRole = member.role;
+  if (body.role === "admin" || body.role === "member") {
+    nextRole = body.role;
+  }
+
+  let nextQuotaPct: number | null = member.quota_pct;
+  if ("quotaPct" in body) {
+    if (body.quotaPct === null || body.quotaPct === "" || body.quotaPct === 0 || body.quotaPct === "0") {
+      nextQuotaPct = null;
+    } else {
+      const parsed = Number(body.quotaPct);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100) {
+        return c.json({ ok: false, error: "配额比例需在 1% ~ 100% 之间，或留空恢复自动均分" }, 400);
+      }
+      nextQuotaPct = Math.round(parsed * 10) / 10;
+    }
+  }
+
+  let nextEmailHash = member.expected_email_hash;
+  let nextEmailHint = member.email_hint;
+  let nextAccountStatus = member.last_account_status;
+
+  if (body.clearEmail === true) {
+    nextEmailHash = null;
+    nextEmailHint = null;
+    nextAccountStatus = "unbound";
+  } else if (typeof body.email === "string" && body.email.trim()) {
+    const cleanEmail = normalizeEmail(body.email);
+    if (!cleanEmail) {
+      return c.json({ ok: false, error: "邮箱格式无效" }, 400);
+    }
+    const hashed = await sha256Hex(cleanEmail);
+    if (hashed !== member.expected_email_hash) {
+      nextEmailHash = hashed;
+      nextEmailHint = maskEmailHint(cleanEmail);
+      nextAccountStatus = "unknown";
+    }
+  }
+
+  const stmts = [
+    c.env.DB.prepare(
+      `UPDATE members
+       SET name = ?, role = ?, quota_pct = ?, expected_email_hash = ?, email_hint = ?, last_account_status = ?
+       WHERE id = ?`,
+    ).bind(
+      nextName,
+      nextRole,
+      nextQuotaPct,
+      nextEmailHash,
+      nextEmailHint,
+      nextAccountStatus,
+      id,
+    ),
+  ];
+
+  if (nextRole !== member.role) {
+    stmts.push(
+      c.env.DB.prepare("UPDATE web_users SET role = ?, updated_at = ? WHERE member_id = ?").bind(
+        nextRole,
+        now,
+        id,
+      ),
+    );
+  }
+
+  await c.env.DB.batch(stmts);
+
+  return c.json({
+    ok: true,
+    member: {
+      id,
+      name: nextName,
+      role: nextRole,
+      quotaPct: nextQuotaPct,
+      emailHint: nextEmailHint,
+      hasBoundEmail: Boolean(nextEmailHash),
+    },
+  });
+});
+
 app.post("/api/admin/members/:id/rotate-token", async (c) => {
   const now = Date.now();
   const auth = await resolveAuth(c, now);

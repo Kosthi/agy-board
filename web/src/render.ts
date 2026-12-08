@@ -36,6 +36,7 @@ export interface UiState {
   useAdminKeyLogin: boolean;
   showManageModal: boolean;
   adminTab: AdminTab;
+  editingMemberId: string | null;
   showGuideModal: boolean;
   guideOs: GuideOsTab;
   pendingConfirmKey: string | null;
@@ -429,23 +430,76 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
   let paneBody = "";
 
   if (activeTab === "members" && isAdmin) {
-    paneTitle = zh ? "家庭组成员与邀请码管理" : "Family Members & Invites";
+    paneTitle = zh ? "家庭组成员与配额管理" : "Family Members & Quotas";
     const rows = board.members
       .map((m) => {
         const confirming = state.pendingConfirmKey === `member:${m.id}`;
+        const editing = state.editingMemberId === m.id;
+        const quotaBadge = m.isCustomQuota
+          ? `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}% (${zh ? "指定" : "pinned"})`
+          : `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}% (${zh ? "均分" : "auto"})`;
         return `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid var(--hairline);border-radius:8px;background:var(--canvas-soft);margin-bottom:7px">
-            <div style="display:flex;align-items:center;gap:8px;min-width:0">
-              <span class="dot" style="width:9px;height:9px;background:${escapeHtml(m.color)}"></span>
-              <div>
-                <div style="font-weight:600;font-size:13px">${escapeHtml(m.name)} ${m.role === "admin" ? `<span class="ntag ntag-gray">${zh ? "管理员" : "admin"}</span>` : ""}</div>
-                <div style="font-size:11px;color:var(--muted)">${m.emailHint ? escapeHtml(m.emailHint) : zh ? "未限定邮箱" : "unbound email"} · <span class="mono">${formatTokens(m.totalTokens)} (${formatUsd(m.estUsd)})</span></div>
+          <div style="padding:9px 11px;border:1px solid ${editing ? "var(--primary)" : "var(--hairline)"};border-radius:8px;background:var(--canvas-soft);margin-bottom:7px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span class="dot" style="width:9px;height:9px;background:${escapeHtml(m.color)}"></span>
+                <div>
+                  <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                    <span>${escapeHtml(m.name)}</span>
+                    ${m.role === "admin" ? `<span class="ntag ntag-gray">${zh ? "管理员" : "admin"}</span>` : ""}
+                    <span class="ntag ${m.isCustomQuota ? "ntag-tier" : "ntag-gray"} mono">${escapeHtml(quotaBadge)}</span>
+                  </div>
+                  <div style="font-size:11px;color:var(--muted);margin-top:2px">${m.emailHint ? escapeHtml(m.emailHint) : zh ? "未限定邮箱" : "unbound email"} · <span class="mono">${formatTokens(m.totalTokens)} (${formatUsd(m.estUsd)})</span></div>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0">
+                <button type="button" class="btn btn-sm ${editing ? "btn-primary" : ""}" data-action="toggle-edit-member" data-id="${escapeHtml(m.id)}">${editing ? (zh ? "收起" : "Close") : zh ? "编辑配额" : "Edit"}</button>
+                <button type="button" class="btn btn-sm" data-action="rotate-token" data-id="${escapeHtml(m.id)}">${zh ? "重置邀请码" : "Reset Invite"}</button>
+                <button type="button" class="btn btn-sm ${confirming ? "btn-primary" : "btn-danger"}" data-action="remove-member" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">${confirming ? (zh ? "确认移除?" : "Confirm?") : zh ? "移除" : "Remove"}</button>
               </div>
             </div>
-            <div style="display:flex;gap:6px;flex-shrink:0">
-              <button type="button" class="btn btn-sm" data-action="rotate-token" data-id="${escapeHtml(m.id)}">${zh ? "重置邀请码" : "Reset Invite"}</button>
-              <button type="button" class="btn btn-sm ${confirming ? "btn-primary" : "btn-danger"}" data-action="remove-member" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">${confirming ? (zh ? "确认移除?" : "Confirm?") : zh ? "移除" : "Remove"}</button>
-            </div>
+            ${
+              editing
+                ? `<form class="form-grid" data-edit-member-id="${escapeHtml(m.id)}" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--hairline)">
+                     <div class="field">
+                       <label>${zh ? "约定周限额比例 %（留空则自动均分剩余份额）" : "Allocated Weekly Share % (blank = auto equal)"}</label>
+                       <input type="number" name="quotaPct" min="1" max="100" step="0.5" value="${m.isCustomQuota ? escapeHtml(String(Number(m.allocatedPct.toFixed(1)))) : ""}" placeholder="${zh ? "留空 = 自动均分" : "Blank = auto equal"}" />
+                     </div>
+                     <div class="field">
+                       <label>${zh ? "成员昵称" : "Member Name"}</label>
+                       <input type="text" name="name" required maxlength="40" value="${escapeHtml(m.name)}" />
+                     </div>
+                     <div class="field">
+                       <label>${zh ? "角色权限" : "Role"}</label>
+                       <select name="role">
+                         <option value="member" ${m.role !== "admin" ? "selected" : ""}>${zh ? "家庭成员 (member)" : "Member"}</option>
+                         <option value="admin" ${m.role === "admin" ? "selected" : ""}>${zh ? "管理员 (admin)" : "Admin"}</option>
+                       </select>
+                     </div>
+                     <div class="field">
+                       <label>${zh ? "改绑家庭组 Gmail（留空保持不变）" : "Update Bound Gmail (blank = keep current)"}</label>
+                       <input type="email" name="email" placeholder="${m.emailHint ? escapeHtml(`${zh ? "当前" : "Current"}: ${m.emailHint}`) : "member@gmail.com"}" />
+                     </div>
+                     ${
+                       m.hasBoundEmail
+                         ? `<div class="field span-2" style="flex-direction:row;align-items:center;gap:6px">
+                              <input type="checkbox" id="clear-email-${escapeHtml(m.id)}" name="clearEmail" value="1" style="width:auto;height:auto" />
+                              <label for="clear-email-${escapeHtml(m.id)}" style="cursor:pointer">${zh ? `解除当前邮箱限制 (${escapeHtml(m.emailHint || "")})` : "Unbind current email restriction"}</label>
+                            </div>`
+                         : ""
+                     }
+                     <div class="field span-2" style="flex-direction:row;justify-content:flex-end;gap:6px">
+                       ${
+                         m.isCustomQuota
+                           ? `<button type="button" class="btn btn-sm" data-action="reset-member-quota" data-id="${escapeHtml(m.id)}">${zh ? "恢复自动均分" : "Reset to Auto Equal"}</button>`
+                           : ""
+                       }
+                       <button type="button" class="btn btn-sm" data-action="cancel-edit-member">${zh ? "取消" : "Cancel"}</button>
+                       <button type="submit" class="btn btn-sm btn-primary">${zh ? "保存修改" : "Save Changes"}</button>
+                     </div>
+                   </form>`
+                : ""
+            }
           </div>
         `;
       })
@@ -960,7 +1014,11 @@ export function renderApp(state: UiState): string {
                         <div class="meter-box">
                           <div class="meter-top">
                             <span class="mono" style="font-weight:600">${zh ? "估算" : "Used"} ${m.personalQuotaUsedPct.toFixed(1)}%</span>
-                            <span style="color:var(--muted);font-size:11px">${zh ? "限额" : "Cap"} ${m.allocatedPct.toFixed(0)}%${m.isCustomQuota ? (zh ? " (指定)" : " (pin)") : ""}</span>
+                            ${
+                              board.viewer.scope === "admin"
+                                ? `<button type="button" data-action="jump-edit-member" data-id="${escapeHtml(m.id)}" title="${zh ? "点击调整该成员配额比例" : "Click to edit member quota"}" style="background:none;border:0;padding:0;color:var(--muted);font-size:11px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:2px">${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}%${m.isCustomQuota ? (zh ? " (指定)" : " (pin)") : ""} ✎</button>`
+                                : `<span style="color:var(--muted);font-size:11px">${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}%${m.isCustomQuota ? (zh ? " (指定)" : " (pin)") : ""}</span>`
+                            }
                           </div>
                           <div class="meter-track">
                             <div class="meter-fill ${meterTone}" style="width:${progressRatio.toFixed(1)}%"></div>

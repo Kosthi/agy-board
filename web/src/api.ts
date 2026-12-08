@@ -113,6 +113,35 @@ export async function createMember(input: {
   return parseJsonOrThrow<CreateMemberResponse>(res);
 }
 
+export async function updateMember(
+  memberId: string,
+  input: {
+    name?: string;
+    role?: "member" | "admin";
+    quotaPct?: number | null;
+    email?: string;
+    clearEmail?: boolean;
+  },
+): Promise<{
+  ok: boolean;
+  member: {
+    id: string;
+    name: string;
+    role: string;
+    quotaPct: number | null;
+    emailHint: string | null;
+    hasBoundEmail: boolean;
+  };
+}> {
+  const res = await fetch(`/api/admin/members/${encodeURIComponent(memberId)}`, {
+    method: "PATCH",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return parseJsonOrThrow(res);
+}
+
 export async function rotateMemberToken(
   memberId: string,
 ): Promise<{ ok: boolean; token: string; inviteUri: string }> {

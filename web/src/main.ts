@@ -11,6 +11,7 @@ import {
   rotateMemberToken,
   setupInitialAdmin,
   updateBoardTitle,
+  updateMember,
   upsertWebUser,
 } from "./api";
 import { renderApp, type LangMode, type UiState } from "./render";
@@ -65,6 +66,7 @@ const state: UiState = {
   useAdminKeyLogin: false,
   showManageModal: false,
   adminTab: "members",
+  editingMemberId: null,
   showGuideModal: false,
   guideOs: detectDefaultGuideOs(),
   pendingConfirmKey: null,
@@ -139,7 +141,13 @@ function resetAutoRefreshTimer(): void {
   }
   if (state.refreshSec > 0) {
     autoRefreshTimer = window.setInterval(() => {
-      if (!document.hidden && !state.loading && state.authStatus?.authenticated) {
+      if (
+        !document.hidden &&
+        !state.loading &&
+        state.authStatus?.authenticated &&
+        !state.showManageModal &&
+        !state.showGuideModal
+      ) {
         void refreshAll(true);
       }
     }, state.refreshSec * 1000);
@@ -275,7 +283,10 @@ root.addEventListener("click", async (ev) => {
   const overlayEl = el.closest<HTMLElement>("[data-overlay-close]");
   if (overlayEl && el === overlayEl) {
     if (overlayEl.dataset.overlayClose === "guide") state.showGuideModal = false;
-    if (overlayEl.dataset.overlayClose === "manage") state.showManageModal = false;
+    if (overlayEl.dataset.overlayClose === "manage") {
+      state.showManageModal = false;
+      state.editingMemberId = null;
+    }
     state.pendingConfirmKey = null;
     paint();
     return;
@@ -371,8 +382,31 @@ root.addEventListener("click", async (ev) => {
     paint();
   } else if (action === "close-manage") {
     state.showManageModal = false;
+    state.editingMemberId = null;
     state.pendingConfirmKey = null;
     paint();
+  } else if (action === "jump-edit-member" && target.dataset.id) {
+    state.showManageModal = true;
+    state.adminTab = "members";
+    state.editingMemberId = target.dataset.id;
+    state.pendingConfirmKey = null;
+    paint();
+  } else if (action === "toggle-edit-member" && target.dataset.id) {
+    state.editingMemberId = state.editingMemberId === target.dataset.id ? null : target.dataset.id;
+    state.pendingConfirmKey = null;
+    paint();
+  } else if (action === "cancel-edit-member") {
+    state.editingMemberId = null;
+    paint();
+  } else if (action === "reset-member-quota" && target.dataset.id) {
+    try {
+      await updateMember(target.dataset.id, { quotaPct: null });
+      state.editingMemberId = null;
+      showToast(state.lang === "en" ? "✅ Quota reset to auto equal" : "✅ 已恢复自动均分配额");
+      await refreshAll();
+    } catch (err) {
+      showToast(`❌ ${err instanceof Error ? err.message : String(err)}`);
+    }
   } else if (action === "dismiss-invite") {
     state.latestInvite = null;
     paint();
@@ -571,6 +605,39 @@ root.addEventListener("submit", async (ev) => {
     } catch (err) {
       showToast(`❌ ${err instanceof Error ? err.message : String(err)}`);
     }
+  } else if (form.dataset.editMemberId) {
+    ev.preventDefault();
+    const memberId = form.dataset.editMemberId;
+    const fd = new FormData(form);
+    const name = String(fd.get("name") || "").trim();
+    const role = String(fd.get("role") || "member") === "admin" ? "admin" : "member";
+    const rawQuota = String(fd.get("quotaPct") || "").trim();
+    const quotaPct = rawQuota === "" ? null : Number(rawQuota);
+    const email = String(fd.get("email") || "").trim();
+    const clearEmail = fd.get("clearEmail") === "1";
+
+    if (!name) {
+      showToast("❌ 成员昵称不能为空");
+      return;
+    }
+    if (quotaPct !== null && (!Number.isFinite(quotaPct) || quotaPct < 1 || quotaPct > 100)) {
+      showToast("❌ 配额比例需在 1% ~ 100% 之间，或留空恢复自动均分");
+      return;
+    }
+
+    try {
+      await updateMember(memberId, {
+        name,
+        role,
+        quotaPct,
+        ...(clearEmail ? { clearEmail: true } : email ? { email } : {}),
+      });
+      state.editingMemberId = null;
+      showToast(state.lang === "en" ? "✅ Member updated" : `✅ 已更新成员「${name}」配额与设置`);
+      await refreshAll();
+    } catch (err) {
+      showToast(`❌ ${err instanceof Error ? err.message : String(err)}`);
+    }
   } else if (form.id === "title-form") {
     ev.preventDefault();
     const fd = new FormData(form);
@@ -590,6 +657,7 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && (state.showGuideModal || state.showManageModal)) {
     state.showGuideModal = false;
     state.showManageModal = false;
+    state.editingMemberId = null;
     paint();
   }
 });

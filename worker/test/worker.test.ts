@@ -470,6 +470,81 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
       env,
     );
     expect(replayRes.status).toBe(401);
+
+    // 8. Admin can update existing member's quotaPct (while non-admin gets 403)
+    const nonAdminPatchRes = await app.request(
+      `https://board.example.com/api/admin/members/${encodeURIComponent(aliceCreated.member.id)}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bobCreated.token}`,
+        },
+        body: JSON.stringify({ quotaPct: 35 }),
+      },
+      env,
+    );
+    expect(nonAdminPatchRes.status).toBe(403);
+
+    const patchPinRes = await app.request(
+      `https://board.example.com/api/admin/members/${encodeURIComponent(aliceCreated.member.id)}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aliceCreated.token}`,
+        },
+        body: JSON.stringify({ quotaPct: 35, name: "Alice Pro" }),
+      },
+      env,
+    );
+    expect(patchPinRes.status).toBe(200);
+
+    const boardAfterPin = await (
+      await app.request(
+        "https://board.example.com/api/board?period=today",
+        { headers: { Authorization: `Bearer ${aliceCreated.token}` } },
+        env,
+      )
+    ).json<{
+      members: Array<{ id: string; name: string; allocatedPct: number; isCustomQuota: boolean }>;
+    }>();
+    const alicePinned = boardAfterPin.members.find((m) => m.id === aliceCreated.member.id)!;
+    const bobAuto = boardAfterPin.members.find((m) => m.id === bobCreated.member.id)!;
+    expect(alicePinned.name).toBe("Alice Pro");
+    expect(alicePinned.isCustomQuota).toBe(true);
+    expect(alicePinned.allocatedPct).toBe(35);
+    // Remaining 65% automatically goes to Bob!
+    expect(bobAuto.isCustomQuota).toBe(false);
+    expect(bobAuto.allocatedPct).toBe(65);
+
+    // Reset Alice's quotaPct back to null -> automatic 50/50 equal share restored!
+    const patchResetRes = await app.request(
+      `https://board.example.com/api/admin/members/${encodeURIComponent(aliceCreated.member.id)}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aliceCreated.token}`,
+        },
+        body: JSON.stringify({ quotaPct: null }),
+      },
+      env,
+    );
+    expect(patchResetRes.status).toBe(200);
+    const boardAfterReset = await (
+      await app.request(
+        "https://board.example.com/api/board?period=today",
+        { headers: { Authorization: `Bearer ${aliceCreated.token}` } },
+        env,
+      )
+    ).json<{
+      members: Array<{ id: string; allocatedPct: number; isCustomQuota: boolean }>;
+    }>();
+    for (const m of boardAfterReset.members) {
+      expect(m.isCustomQuota).toBe(false);
+      expect(m.allocatedPct).toBe(50);
+    }
   });
 
   it("supports first-boot PBKDF2 username/password setup, session cookie auth, password rotation, and brute-force rate limiting", async () => {
