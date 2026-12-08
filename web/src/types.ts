@@ -168,6 +168,11 @@ export interface BoardPayload {
   ok: boolean;
   boardTitle: string;
   trackingStartAt: number | null;
+  pricingMeta?: {
+    updatedAt: number | null;
+    source: string;
+    modelCount: number;
+  };
   serverVersion: string;
   period: BoardPeriod;
   sourceFilter: SourceFilter;

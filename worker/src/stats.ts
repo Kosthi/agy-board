@@ -13,7 +13,9 @@ import {
   estimateCacheSavedUsd,
   estimateUsageUsd,
   formatModelDisplayLabel,
+  loadDynamicPricing,
   lookupRate,
+  type DynamicRatesMap,
   type ModelFamily,
 } from "./pricing.js";
 import {
@@ -118,6 +120,11 @@ export interface BoardPayload {
   ok: true;
   boardTitle: string;
   trackingStartAt: number | null;
+  pricingMeta: {
+    updatedAt: number | null;
+    source: string;
+    modelCount: number;
+  };
   serverVersion: string;
   period: BoardPeriod;
   sourceFilter: SourceFilter;
@@ -186,15 +193,15 @@ function periodStartMs(period: BoardPeriod, now: number): number {
   }
 }
 
-function bucketUsd(row: UsageBucketRow): number {
+function bucketUsd(row: UsageBucketRow, dynamicRates?: DynamicRatesMap): number {
+  const inp = Number(row.input_tokens) || 0;
+  const out = Number(row.output_tokens) || 0;
+  const cr = Number(row.cache_read_tokens) || 0;
+  if (inp + out + cr > 0) {
+    return estimateUsageUsd(row.model, inp, out, cr, dynamicRates);
+  }
   const stored = Number(row.est_usd);
-  if (Number.isFinite(stored) && stored > 0) return stored;
-  return estimateUsageUsd(
-    row.model,
-    Number(row.input_tokens) || 0,
-    Number(row.output_tokens) || 0,
-    Number(row.cache_read_tokens) || 0,
-  );
+  return Number.isFinite(stored) && stored > 0 ? stored : 0;
 }
 
 function formatShiftedShortHour(ms: number, tzShiftMs: number): string {
@@ -229,10 +236,12 @@ export async function buildBoardPayload(params: {
   const tzOffsetMinutes = params.tzOffsetMinutes ?? 0;
   const tzShiftMs = -tzOffsetMinutes * 60_000;
   const now = params.now ?? Date.now();
-  const [boardTitle, trackingStartAt] = await Promise.all([
+  const [boardTitle, trackingStartAt, dynamicPricing] = await Promise.all([
     getBoardTitle(db, env),
     getTrackingStartAt(db),
+    loadDynamicPricing(db, now),
   ]);
+  const dynamicRates = dynamicPricing.map;
 
   const rawLookbackStart = Math.floor((now - 31 * DAY_MS) / HOUR_MS) * HOUR_MS;
   const lookbackStart =
@@ -267,6 +276,7 @@ export async function buildBoardPayload(params: {
     snapshots,
     cycles,
     buckets: allBucketsUnfiltered,
+    dynamicRates,
     now,
   });
 
@@ -336,7 +346,7 @@ export async function buildBoardPayload(params: {
     const cr = Number(b.cache_read_tokens) || 0;
     const th = Number(b.thinking_tokens) || 0;
     const st = Number(b.steps) || 0;
-    const usd = bucketUsd(b);
+    const usd = bucketUsd(b, dynamicRates);
     const tok = inp + out + cr;
 
     // Populate 7-day member mini-chart data regardless of whether `today` is selected
@@ -377,7 +387,7 @@ export async function buildBoardPayload(params: {
     mAcc.steps += st;
     mAcc.usd += usd;
 
-    const dispLabel = formatModelDisplayLabel(b.model || "antigravity-unknown");
+    const dispLabel = formatModelDisplayLabel(b.model || "antigravity-unknown", dynamicRates);
     const fam = classifyModelFamily(b.model || "");
     const mm = mAcc.models.get(dispLabel) ?? {
       label: dispLabel,
@@ -397,13 +407,13 @@ export async function buildBoardPayload(params: {
     periodOutputTokens += out;
     periodCacheReadTokens += cr;
     periodThinkingTokens += th;
-    periodCacheSavedUsd += estimateCacheSavedUsd(b.model || "", cr);
+    periodCacheSavedUsd += estimateCacheSavedUsd(b.model || "", cr, dynamicRates);
     if (isCli) periodCliTokens += tok;
     else periodDesktopTokens += tok;
     periodTotalSteps += st;
     periodTotalUsd += usd;
 
-    const rate = lookupRate(b.model || "");
+    const rate = lookupRate(b.model || "", dynamicRates);
     const rateLabel = `$${fmtRateNum(rate.inputPerM)}/$${fmtRateNum(rate.outputPerM)}/$${fmtRateNum(rate.cacheReadPerM)}`;
     const gEntry = modelMap.get(dispLabel) ?? {
       rawModel: b.model || dispLabel,
@@ -555,7 +565,7 @@ export async function buildBoardPayload(params: {
     }))
     .sort((a, b) => b.estUsd - a.estUsd || b.tokens - a.tokens);
 
-  const trends = buildTrendSeries(filteredBuckets, activeMemberIds, now, tzShiftMs);
+  const trends = buildTrendSeries(filteredBuckets, activeMemberIds, now, tzShiftMs, dynamicRates);
 
   const totalPrompt = periodInputTokens + periodCacheReadTokens;
   const cacheHitPct = totalPrompt > 0 ? round1((periodCacheReadTokens / totalPrompt) * 100) : 0;
@@ -572,6 +582,11 @@ export async function buildBoardPayload(params: {
     ok: true,
     boardTitle,
     trackingStartAt,
+    pricingMeta: {
+      updatedAt: dynamicPricing.snapshot?.updatedAt ?? null,
+      source: dynamicPricing.snapshot?.source ?? "builtin",
+      modelCount: dynamicPricing.snapshot?.modelCount ?? 0,
+    },
     serverVersion: "0.1.1",
     period,
     sourceFilter,
@@ -612,6 +627,7 @@ function buildTrendSeries(
   activeMemberIds: ReadonlySet<string>,
   now: number,
   tzShiftMs: number,
+  dynamicRates?: DynamicRatesMap,
 ): { hourly: TrendPoint[]; daily: TrendPoint[]; weekly: TrendPoint[] } {
   const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
   const curDay = localDayStartMs(now, tzShiftMs);
@@ -668,7 +684,7 @@ function buildTrendSeries(
       (Number(b.input_tokens) || 0) +
       (Number(b.output_tokens) || 0) +
       (Number(b.cache_read_tokens) || 0);
-    const usd = bucketUsd(b);
+    const usd = bucketUsd(b, dynamicRates);
     if (tok <= 0 && usd <= 0) continue;
     const fam = classifyModelFamily(b.model);
 

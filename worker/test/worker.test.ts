@@ -2,7 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/crypto.js";
 import type { Env } from "../src/db.js";
-import app from "../src/index.js";
+import { app } from "../src/index.js";
+import { parseOpenRouterModelsPricing, refreshDynamicPricing } from "../src/pricing.js";
 
 /**
  * Lightweight in-memory `D1Database` adapter over Node 24's built-in `node:sqlite`
@@ -392,9 +393,9 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
       };
     };
 
-    // Alice $3.00 (preserved despite shrink attempt!) + Bob $1.00 (mismatch $42 ignored!) = $4.00
+    // Alice $6.00 (preserved despite shrink attempt!) + Bob $2.00 (mismatch ignored!) = $8.00
     expect(board.summary.memberCount).toBe(2);
-    expect(board.summary.totalUsd).toBeCloseTo(4.0, 4);
+    expect(board.summary.totalUsd).toBeCloseTo(8.0, 4);
     expect(board.summary.totalTokens).toBe(1_600_000);
 
     expect(board.sharedQuota.configured).toBe(true);
@@ -418,14 +419,14 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     expect(gwPool.remainingPct).toBe(60);
     expect(gwPool.consumedPct).toBe(40);
     expect(gwPool.dropPct).toBe(40);
-    // Both Alice and Bob synced up to `now` -> 100% reconciled (2/2), and $4.00 / 40% => $0.10/1% => $10.00 implied 100% weekly pool!
+    // Both Alice and Bob synced up to `now` -> 100% reconciled (2/2), and $8.00 / 40% => $0.20/1% => $20.00 implied 100% weekly pool!
     expect(gwPool.reconciliationStatus).toBe("reconciled");
     expect(gwPool.coveredMembers).toBe(2);
     expect(gwPool.memberCount).toBe(2);
-    expect(gwPool.usdPerPct).toBeCloseTo(0.1, 3);
-    expect(gwPool.impliedTotalPoolUsd).toBeCloseTo(10.0, 2);
-    // Alice has 75% of Gemini usage ($3/$4) -> 75% * 40% drop = 30% attributed drop!
-    // Bob has 25% of Gemini usage ($1/$4) -> 25% * 40% drop = 10% attributed drop!
+    expect(gwPool.usdPerPct).toBeCloseTo(0.2, 3);
+    expect(gwPool.impliedTotalPoolUsd).toBeCloseTo(20.0, 2);
+    // Alice has 75% of Gemini usage ($6/$8) -> 75% * 40% drop = 30% attributed drop!
+    // Bob has 25% of Gemini usage ($2/$8) -> 25% * 40% drop = 10% attributed drop!
     const aliceShare = gwPool.memberShares.find((s) => s.memberName === "Alice")!;
     const bobShare = gwPool.memberShares.find((s) => s.memberName === "Bob")!;
     expect(aliceShare.usageSharePct).toBe(75);
@@ -827,5 +828,128 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     const lastPt = boardJson.trends.hourly[boardJson.trends.hourly.length - 1]!;
     const expectedPstHour = `${String(new Date(lastPt.bucketMs - 8 * hourMs).getUTCHours()).padStart(2, "0")}:00`;
     expect(lastPt.label).toBe(expectedPstHour);
+  });
+
+  it("parses OpenRouter pricing and recalculates existing D1 usage buckets dynamically", async () => {
+    const env: Env = {
+      DB: createMemoryD1(),
+      ADMIN_KEY: "secret_admin_pricing",
+      BOARD_TITLE: "动态定价测试",
+    };
+
+    const parsed = parseOpenRouterModelsPricing({
+      data: [
+        {
+          id: "google/gemini-4-carbon",
+          name: "Google: Gemini 4 Carbon",
+          pricing: { prompt: "0.000004", completion: "0.00002", input_cache_read: "0.0000002" },
+        },
+        {
+          id: "google/gemini-4-carbon:batch",
+          name: "Ignored Batch",
+          pricing: { prompt: "0.000002", completion: "0.00001", input_cache_read: "0.0000001" },
+        },
+        {
+          id: "google/gemini-4-neon",
+          name: "Google: Gemini 4 Neon",
+          pricing: { prompt: "0.000003", completion: "0.000015", input_cache_read: "0.00000015" },
+        },
+        {
+          id: "anthropic/claude-opus-5.5",
+          name: "Anthropic: Claude Opus 5.5",
+          pricing: { prompt: "0.000004", completion: "0.00002", input_cache_read: "0.0000002" },
+        },
+        {
+          id: "google/gemini-4-hydrogen",
+          name: "Google: Gemini 4 Hydrogen",
+          pricing: { prompt: "0.0000015", completion: "0.0000075", input_cache_read: "0.000000075" },
+        },
+        {
+          id: "openai/gpt-oss-120b",
+          name: "OpenAI: gpt-oss-120b",
+          pricing: { prompt: "0.00000009", completion: "0.00000036", input_cache_read: "0" },
+        },
+      ],
+    });
+    expect(parsed["gemini-4-carbon"]?.inputPerM).toBe(4);
+    expect(parsed["gemini-4-carbon"]?.outputPerM).toBe(20);
+    expect(parsed["gemini-4-carbon"]?.cacheReadPerM).toBe(0.2);
+    expect(parsed["claude-opus-5-5"]?.inputPerM).toBe(4);
+    expect(Object.keys(parsed)).not.toContain("gemini-4-carbon-batch");
+
+    // Create member and upload a Carbon bucket (1M input = $4 under current builtin)
+    const createRes = await app.request(
+      "https://board.example.com/api/admin/members",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Key": "secret_admin_pricing",
+        },
+        body: JSON.stringify({ name: "Alice", role: "admin" }),
+      },
+      env,
+    );
+    const { token } = (await createRes.json()) as { token: string };
+    const curHour = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+
+    await app.request(
+      "https://board.example.com/api/sync",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          deviceId: "dev_pricing_01",
+          buckets: [
+            {
+              hourMs: curHour,
+              source: "cli",
+              model: "gemini-4-carbon",
+              inputTokens: 1_000_000,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              steps: 1,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+
+    // Simulate a future price change synced from OpenRouter ($6/M input for Carbon)
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: "google/gemini-4-carbon", name: "Google: Gemini 4 Carbon", pricing: { prompt: "0.000006", completion: "0.00003", input_cache_read: "0.0000003" } },
+            { id: "google/gemini-4-neon", name: "Google: Gemini 4 Neon", pricing: { prompt: "0.000003", completion: "0.000015", input_cache_read: "0.00000015" } },
+            { id: "google/gemini-4-hydrogen", name: "Google: Gemini 4 Hydrogen", pricing: { prompt: "0.0000015", completion: "0.0000075", input_cache_read: "0.000000075" } },
+            { id: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.5", pricing: { prompt: "0.000004", completion: "0.00002", input_cache_read: "0.0000002" } },
+            { id: "anthropic/claude-sonnet-5.5", name: "Anthropic: Claude Sonnet 5.5", pricing: { prompt: "0.000002", completion: "0.00001", input_cache_read: "0.0000001" } },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const snap = await refreshDynamicPricing(env.DB, Date.now(), mockFetch);
+    expect(snap.modelCount).toBe(5);
+
+    // Existing bucket should immediately recalculate to $6.00!
+    const boardRes = await app.request(
+      "https://board.example.com/api/board?period=today",
+      { headers: { Authorization: `Bearer ${token}` } },
+      env,
+    );
+    expect(boardRes.status).toBe(200);
+    const boardJson = (await boardRes.json()) as {
+      summary: { totalUsd: number };
+      pricingMeta: { source: string; modelCount: number };
+    };
+    expect(boardJson.summary.totalUsd).toBe(6);
+    expect(boardJson.pricingMeta.source).toBe("openrouter");
+    expect(boardJson.pricingMeta.modelCount).toBe(5);
   });
 });

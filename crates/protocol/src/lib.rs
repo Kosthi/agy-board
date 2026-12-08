@@ -66,8 +66,8 @@ mod tests {
         assert_eq!(classify_model_family("claude-opus-5-5"), "thirdParty");
         assert_eq!(classify_model_family("gpt-oss-120b"), "thirdParty");
 
-        // 1M input ($2.0) + 500k output ($5.0) + 1M cache_read ($0.1) = $7.1
+        // 1M input ($4.0) + 500k output ($10.0) + 1M cache_read ($0.2) = $14.2
         let usd = estimate_usage_usd("gemini-4-carbon-high", 1_000_000, 500_000, 1_000_000, 0);
-        assert!((usd - 7.1).abs() < 1e-6);
+        assert!((usd - 14.2).abs() < 1e-6);
     }
 }

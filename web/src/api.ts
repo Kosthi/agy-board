@@ -213,3 +213,16 @@ export async function updateBoardSettings(input: {
   });
   return parseJsonOrThrow(res);
 }
+
+export async function refreshModelPricing(): Promise<{
+  ok: boolean;
+  updatedAt: number;
+  source: string;
+  modelCount: number;
+}> {
+  const res = await fetch("/api/admin/pricing/refresh", {
+    method: "POST",
+    credentials: "same-origin",
+  });
+  return parseJsonOrThrow(res);
+}

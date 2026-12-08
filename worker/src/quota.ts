@@ -4,7 +4,12 @@ import type {
   QuotaPoolCycleRow,
   UsageBucketRow,
 } from "./db.js";
-import { classifyModelFamily, estimateUsageUsd, type ModelFamily } from "./pricing.js";
+import {
+  classifyModelFamily,
+  estimateUsageUsd,
+  type DynamicRatesMap,
+  type ModelFamily,
+} from "./pricing.js";
 
 export const HOUR_MS = 3_600_000;
 export const QUOTA_EPOCH_SENTINEL_MS = 86_400_000;
@@ -568,9 +573,10 @@ export function buildSharedQuotaOverview(params: {
   snapshots: readonly MemberQuotaSnapshotRow[];
   cycles: readonly QuotaPoolCycleRow[];
   buckets: readonly UsageBucketRow[];
+  dynamicRates?: DynamicRatesMap;
   now: number;
 }): SharedQuotaOverview {
-  const { members, snapshots, cycles, buckets, now } = params;
+  const { members, snapshots, cycles, buckets, dynamicRates, now } = params;
   const activeMemberIds = new Set(members.map((m) => m.id));
   const memberNameById = new Map(members.map((m) => [m.id, m.name]));
   const validSnapshots = snapshots
@@ -690,19 +696,14 @@ export function buildSharedQuotaOverview(params: {
       if (b.bucket_hour_ms < cycleStartHourMs || b.bucket_hour_ms > now + HOUR_MS) continue;
       if (classifyModelFamily(b.model) !== spec.family) continue;
 
-      const tokens =
-        (Number(b.input_tokens) || 0) +
-        (Number(b.output_tokens) || 0) +
-        (Number(b.cache_read_tokens) || 0);
+      const inp = Number(b.input_tokens) || 0;
+      const out = Number(b.output_tokens) || 0;
+      const cr = Number(b.cache_read_tokens) || 0;
+      const tokens = inp + out + cr;
       const usd =
-        Number(b.est_usd) > 0
-          ? Number(b.est_usd)
-          : estimateUsageUsd(
-              b.model,
-              Number(b.input_tokens) || 0,
-              Number(b.output_tokens) || 0,
-              Number(b.cache_read_tokens) || 0,
-            );
+        tokens > 0
+          ? estimateUsageUsd(b.model, inp, out, cr, dynamicRates)
+          : Number(b.est_usd) || 0;
       if (tokens <= 0 && usd <= 0) continue;
 
       const cur = perMember.get(b.member_id) ?? { tokens: 0, usd: 0 };

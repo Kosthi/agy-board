@@ -7,6 +7,7 @@ import {
   fetchWebUsers,
   loginWithCredentials,
   logoutSession,
+  refreshModelPricing,
   removeMember,
   rotateMemberToken,
   setupInitialAdmin,
@@ -451,6 +452,19 @@ root.addEventListener("click", async (ev) => {
     try {
       await removeMember(target.dataset.id);
       showToast(`已移除成员「${name}」`);
+      await refreshAll();
+    } catch (err) {
+      showToast(`❌ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else if (action === "refresh-pricing") {
+    try {
+      showToast(state.lang === "en" ? "Syncing model pricing..." : "正在拉取最新模型定价...");
+      const res = await refreshModelPricing();
+      showToast(
+        state.lang === "en"
+          ? `✅ Synced ${res.modelCount} models from OpenRouter`
+          : `✅ 已从 OpenRouter 同步 ${res.modelCount} 个模型最新定价`,
+      );
       await refreshAll();
     } catch (err) {
       showToast(`❌ ${err instanceof Error ? err.message : String(err)}`);

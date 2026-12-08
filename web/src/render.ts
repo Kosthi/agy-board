@@ -631,6 +631,22 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
         </label>
         <button type="submit" class="btn btn-primary" style="align-self:flex-start;height:34px">${zh ? "保存设置" : "Save Settings"}</button>
       </form>
+      <hr class="auth-divider" style="margin:18px 0" />
+      <div style="max-width:460px">
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">${zh ? "模型价格自动同步" : "Automatic Model Pricing Sync"}</div>
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.5;margin-bottom:10px">
+          ${
+            board.pricingMeta?.updatedAt
+              ? zh
+                ? `已从 OpenRouter 同步 ${board.pricingMeta.modelCount} 个模型最新费率（更新于 ${formatRelativeAgo(board.pricingMeta.updatedAt, Date.now(), "zh")}），服务端每日自动刷新并实时重算参考费用。`
+                : `Synced ${board.pricingMeta.modelCount} models from OpenRouter (${formatRelativeAgo(board.pricingMeta.updatedAt, Date.now(), "en")}). Auto-refreshes daily and recalculates USD live.`
+              : zh
+                ? "当前使用内置参考费率；服务端将每日自动从 OpenRouter 拉取最新模型官方定价并实时重算。"
+                : "Using built-in rates; server automatically syncs latest official pricing daily from OpenRouter."
+          }
+        </div>
+        <button type="button" class="btn btn-sm" data-action="refresh-pricing">${zh ? "立即同步最新模型定价" : "Sync Latest Model Pricing Now"}</button>
+      </div>
     `;
   } else {
     paneTitle = zh ? "修改我的登录密码" : "Change My Password";

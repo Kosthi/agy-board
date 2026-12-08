@@ -23,6 +23,11 @@
       "migrations_dir": "migrations"
     }
   ],
+  "triggers": {
+    "crons": [
+      "0 6 * * *"
+    ]
+  },
   "vars": {
     "BOARD_TITLE": "Antigravity 家庭组共享看板"
   }

@@ -36,7 +36,12 @@ import {
   type WebUserRow,
 } from "./db.js";
 import { encodeInviteUri } from "./invite.js";
-import { estimateUsageUsd } from "./pricing.js";
+import {
+  estimateUsageUsd,
+  loadDynamicPricing,
+  PRICING_REFRESH_INTERVAL_MS,
+  refreshDynamicPricing,
+} from "./pricing.js";
 import {
   HOUR_MS,
   parseIncomingSubscriptionQuota,
@@ -57,6 +62,9 @@ function getDummyPbkdf2Hash(): Promise<string> {
   dummyPbkdf2HashPromise ??= hashPasswordPbkdf2("agy-board-dummy-timing-guard");
   return dummyPbkdf2HashPromise;
 }
+
+// Per-isolate throttle to avoid firing concurrent OpenRouter pricing fetches on cold boot.
+let lastBgPricingAttemptMs = 0;
 
 app.use("/api/*", cors());
 
@@ -446,6 +454,19 @@ app.get("/api/board", async (c) => {
     auth,
     now,
   });
+
+  // Trigger non-blocking background pricing sync if dynamic rates are missing or >24h stale
+  const pricingStale =
+    !payload.pricingMeta.updatedAt || now - payload.pricingMeta.updatedAt >= PRICING_REFRESH_INTERVAL_MS;
+  if (pricingStale && now - lastBgPricingAttemptMs >= 10 * 60_000) {
+    lastBgPricingAttemptMs = now;
+    try {
+      c.executionCtx.waitUntil(refreshDynamicPricing(c.env.DB, now).catch(() => {}));
+    } catch {
+      // No ExecutionContext in unit test harness
+    }
+  }
+
   return c.json(payload);
 });
 
@@ -532,7 +553,10 @@ app.post("/api/sync", async (c) => {
   ];
 
   let acceptedBuckets = 0;
-  const trackingStartAt = await getTrackingStartAt(c.env.DB);
+  const [trackingStartAt, dynamicPricing] = await Promise.all([
+    getTrackingStartAt(c.env.DB),
+    loadDynamicPricing(c.env.DB, now),
+  ]);
   const minAllowedHourMs = Math.max(now - 40 * 24 * HOUR_MS, trackingStartAt ?? 0);
   const maxAllowedHourMs = now + 24 * HOUR_MS;
 
@@ -555,7 +579,13 @@ app.post("/api/sync", async (c) => {
       const steps = Math.max(0, Math.floor(Number(b.steps) || 0));
       if (inputTokens + outputTokens + cacheReadTokens === 0 && steps === 0) continue;
 
-      const estUsd = estimateUsageUsd(model, inputTokens, outputTokens, cacheReadTokens);
+      const estUsd = estimateUsageUsd(
+        model,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        dynamicPricing.map,
+      );
 
       stmts.push(
         c.env.DB.prepare(
@@ -1084,6 +1114,28 @@ app.post("/api/admin/settings", async (c) => {
   return c.json({ ok: true, boardTitle, trackingStartAt, purgedBuckets });
 });
 
+app.post("/api/admin/pricing/refresh", async (c) => {
+  const now = Date.now();
+  const auth = await resolveAuth(c, now);
+  if (!auth.authenticated || auth.scope !== "admin") {
+    return c.json({ ok: false, error: "需要管理员权限" }, 403);
+  }
+  try {
+    const snap = await refreshDynamicPricing(c.env.DB, now);
+    return c.json({
+      ok: true,
+      updatedAt: snap.updatedAt,
+      source: snap.source,
+      modelCount: snap.modelCount,
+    });
+  } catch (err) {
+    return c.json(
+      { ok: false, error: err instanceof Error ? err.message : "同步模型价格失败" },
+      502,
+    );
+  }
+});
+
 app.all("*", async (c) => {
   if (c.env.ASSETS) {
     return c.env.ASSETS.fetch(c.req.raw);
@@ -1091,4 +1143,16 @@ app.all("*", async (c) => {
   return c.text("agy-board API running. Build web/dist to serve dashboard assets.", 404);
 });
 
-export default app;
+const workerHandler: ExportedHandler<Env> = {
+  fetch: (request, env, ctx) => app.fetch(request, env, ctx),
+  scheduled: async (_controller, env, ctx) => {
+    ctx.waitUntil(
+      (async () => {
+        await ensureSchema(env.DB);
+        await refreshDynamicPricing(env.DB, Date.now());
+      })().catch(() => {}),
+    );
+  },
+};
+
+export default workerHandler;
