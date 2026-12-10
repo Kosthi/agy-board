@@ -1020,34 +1020,131 @@ tr.detail-row td {
 
 .d7-plot {
   flex: 1;
-  min-height: 68px;
+  min-height: 118px;
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 5px;
   align-items: end;
-  padding-top: 12px;
+  padding-top: 44px;
 }
 
 .d7-col {
+  position: relative;
   height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
+  padding: 2px 1px 0;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.d7-col:hover {
+  z-index: 5;
+  background: var(--canvas-soft);
+}
+
+.d7-bar-track {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
 }
 
 .d7-bar {
+  position: relative;
   width: 100%;
   max-width: 22px;
   min-height: 3px;
   border-radius: 3px 3px 1px 1px;
+  transition: filter 0.12s ease;
+}
+
+.d7-col:hover .d7-bar {
+  filter: brightness(1.08);
+}
+
+.d7-tip {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translate(-50%, 3px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 10;
+  white-space: nowrap;
+  background: var(--surface-card);
+  color: var(--ink);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  padding: 4px 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  text-align: center;
+  transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s ease;
+}
+
+.d7-col:hover .d7-tip {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+}
+
+.d7-col:nth-child(1) .d7-tip,
+.d7-col:nth-child(2) .d7-tip {
+  left: 0;
+  transform: translateY(3px);
+  text-align: left;
+}
+
+.d7-col:nth-child(1):hover .d7-tip,
+.d7-col:nth-child(2):hover .d7-tip {
+  transform: translateY(0);
+}
+
+.d7-col:nth-child(6) .d7-tip,
+.d7-col:nth-child(7) .d7-tip {
+  left: auto;
+  right: 0;
+  transform: translateY(3px);
+  text-align: right;
+}
+
+.d7-col:nth-child(6):hover .d7-tip,
+.d7-col:nth-child(7):hover .d7-tip {
+  transform: translateY(0);
+}
+
+.d7-tip-usd {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.d7-tip-meta {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  line-height: 1.25;
 }
 
 .d7-lbl {
   font-family: var(--font-mono);
   font-size: 9.5px;
   color: var(--muted);
+  transition: color 0.12s ease;
+}
+
+.d7-col:hover .d7-lbl {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 /* Right Column: Stacked Activity Chart + Model Mix */
@@ -1099,6 +1196,10 @@ tr.detail-row td {
   padding: 2px 8px;
   border-radius: var(--r-xs);
   pointer-events: none;
+}
+
+.h-bar-g:hover rect:not([fill="transparent"]) {
+  filter: brightness(1.1);
 }
 
 .model-list {

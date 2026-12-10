@@ -205,8 +205,8 @@ function renderRhythmSvgChart(
         .join(" · ");
       const tipText =
         p.tokens > 0
-          ? `${p.label} · ${formatTokens(p.tokens)} (${formatUsd(p.estUsd)})${topBreakdown ? ` · ${topBreakdown}` : ""}`
-          : `${p.label} · 0 Tokens`;
+          ? `${p.label} · ${formatUsd(p.estUsd)} · ${formatTokens(p.tokens)}${topBreakdown ? ` · ${topBreakdown}` : ""}`
+          : `${p.label} · $0.00 · 0 Tokens`;
 
       const showLbl = idx % labelStep === 0 || idx === n - 1;
       const xAxisText = showLbl
@@ -267,9 +267,21 @@ function renderExpandedMemberDetail(
   const bars7d = m.daily7d
     .map((d) => {
       const hPct = d.tokens > 0 ? Math.max(6, Math.round((d.tokens / max7d) * 100)) : 3;
+      const aria = `${d.label} ${formatUsd(d.estUsd)} (${formatTokens(d.tokens)} Tokens, ${d.steps} ${zh ? "轮" : "turns"})`;
+      const meta =
+        d.tokens > 0
+          ? `${d.label} · ${formatTokens(d.tokens)}${d.steps > 0 ? ` · ${d.steps}${zh ? "轮" : "t"}` : ""}`
+          : `${d.label} · 0 Tokens`;
       return `
-        <div class="d7-col" title="${escapeHtml(d.label)} · ${formatTokens(d.tokens)} Tokens · ${formatUsd(d.estUsd)} (${d.steps} ${zh ? "轮" : "turns"})">
-          <div class="d7-bar" style="height:${hPct}%;background:${d.tokens > 0 ? escapeHtml(m.color) : "var(--surface-strong)"}"></div>
+        <div class="d7-col" aria-label="${escapeHtml(aria)}">
+          <div class="d7-bar-track">
+            <div class="d7-bar" style="height:${hPct}%;background:${d.tokens > 0 ? escapeHtml(m.color) : "var(--surface-strong)"}">
+              <div class="d7-tip" role="tooltip">
+                <div class="d7-tip-usd">${formatUsd(d.estUsd)}</div>
+                <div class="d7-tip-meta">${escapeHtml(meta)}</div>
+              </div>
+            </div>
+          </div>
           <span class="d7-lbl">${escapeHtml(d.label)}</span>
         </div>
       `;
