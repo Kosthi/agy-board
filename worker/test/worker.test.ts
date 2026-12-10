@@ -1,9 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/crypto.js";
-import type { Env } from "../src/db.js";
+import { ensureSchema, type Env } from "../src/db.js";
 import { app } from "../src/index.js";
 import { parseOpenRouterModelsPricing, refreshDynamicPricing } from "../src/pricing.js";
+import { buildBoardPayload } from "../src/stats.js";
 
 /**
  * Lightweight in-memory `D1Database` adapter over Node 24's built-in `node:sqlite`
@@ -951,5 +952,105 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     expect(boardJson.summary.totalUsd).toBe(6);
     expect(boardJson.pricingMeta.source).toBe("openrouter");
     expect(boardJson.pricingMeta.modelCount).toBe(5);
+  });
+
+  it("aligns today and 7d period totals strictly to viewer local calendar days matching daily7d and daily trends", async () => {
+    const db = createMemoryD1();
+    await ensureSchema(db);
+    const env: Env = {
+      DB: db,
+      ADMIN_KEY: "secret_admin_tz_align",
+      BOARD_TITLE: "本地自然日对齐测试",
+    };
+
+    // Pin clock to 2026-12-10 01:22:00 PST (UTC-8 => 2026-12-10T09:22:00Z)
+    const now = Date.parse("2026-12-10T09:22:00Z");
+    const memberId = "mem_koschei";
+    await db
+      .prepare(
+        `INSERT INTO members (id, name, role, color, token_hash, active, created_at)
+         VALUES (?, 'Koschei', 'admin', '#3b82f6', 'tok_hash_1', 1, ?)`,
+      )
+      .bind(memberId, now - 10 * 86_400_000)
+      .run();
+
+    // Seed 4 hourly buckets (all in UTC ms):
+    // 1. 12/03 20:00 PST (= 12/04 04:00Z): inside rolling 168h, but OUTSIDE 7 PST calendar days (12/04..12/10)!
+    // 2. 12/08 15:00 PST (= 12/08 23:00Z): inside 7 PST calendar days
+    // 3. 12/09 14:00 PST (= 12/09 22:00Z): inside rolling 24h, on PST 12/09 (and CST 12/10 06:00!)
+    // 4. 12/10 00:00 PST (= 12/10 08:00Z): on PST 12/10 (and CST 12/10 16:00)
+    const seedBuckets = [
+      { hourIso: "2026-12-04T04:00:00Z", input: 1_000_000, steps: 5 },
+      { hourIso: "2026-12-08T23:00:00Z", input: 2_000_000, steps: 10 },
+      { hourIso: "2026-12-09T22:00:00Z", input: 10_000_000, steps: 50 },
+      { hourIso: "2026-12-10T08:00:00Z", input: 500_000, steps: 3 },
+    ];
+    for (const s of seedBuckets) {
+      await db
+        .prepare(
+          `INSERT INTO usage_buckets (
+            member_id, device_id, bucket_hour_ms, source, model,
+            input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at
+          ) VALUES (?, 'dev_mac', ?, 'desktop', 'gemini-4-carbon', ?, 0, 0, 0, ?, 0, ?)`,
+        )
+        .bind(memberId, Date.parse(s.hourIso), s.input, s.steps, now)
+        .run();
+    }
+
+    const auth = { authenticated: true, scope: "admin" as const, user: null, member: null };
+
+    // 1. PST (UTC-8, tzOffsetMinutes = 480) -> period = "today" must ONLY count 12/10 PST (500k), NOT 12/09 PST (10M)!
+    const pstToday = await buildBoardPayload({
+      db,
+      env,
+      period: "today",
+      tzOffsetMinutes: 480,
+      auth,
+      now,
+    });
+    const mToday = pstToday.members[0]!;
+    const bar1209 = mToday.daily7d.find((d) => d.label === "12/09")!;
+    const bar1210 = mToday.daily7d.find((d) => d.label === "12/10")!;
+    const trend1210 = pstToday.trends.daily[pstToday.trends.daily.length - 1]!;
+
+    expect(bar1209.tokens).toBe(10_000_000);
+    expect(bar1210.tokens).toBe(500_000);
+    expect(mToday.totalTokens).toBe(bar1210.tokens);
+    expect(mToday.estUsd).toBe(bar1210.estUsd);
+    expect(mToday.steps).toBe(bar1210.steps);
+    expect(pstToday.summary.totalTokens).toBe(trend1210.tokens);
+    expect(pstToday.summary.totalUsd).toBe(trend1210.estUsd);
+
+    // 2. PST period = "7d" must match exact 7-day calendar window (12/04..12/10 = 12.5M), excluding 12/03 PST!
+    const pst7d = await buildBoardPayload({
+      db,
+      env,
+      period: "7d",
+      tzOffsetMinutes: 480,
+      auth,
+      now,
+    });
+    const m7d = pst7d.members[0]!;
+    const sum7dTokens = m7d.daily7d.reduce((acc, d) => acc + d.tokens, 0);
+    const sum7dSteps = m7d.daily7d.reduce((acc, d) => acc + d.steps, 0);
+    expect(m7d.totalTokens).toBe(12_500_000);
+    expect(m7d.totalTokens).toBe(sum7dTokens);
+    expect(m7d.steps).toBe(sum7dSteps);
+    expect(pst7d.summary.totalTokens).toBe(pst7d.trends.weekly[pst7d.trends.weekly.length - 1]!.tokens);
+
+    // 3. Same DB viewed in UTC+8 (tzOffsetMinutes = -480): 12/09 22:00Z is 12/10 06:00 CST, so today includes 10.5M!
+    const cstToday = await buildBoardPayload({
+      db,
+      env,
+      period: "today",
+      tzOffsetMinutes: -480,
+      auth,
+      now,
+    });
+    const mCst = cstToday.members[0]!;
+    const cstBar1210 = mCst.daily7d.find((d) => d.label === "12/10")!;
+    expect(mCst.totalTokens).toBe(10_500_000);
+    expect(mCst.totalTokens).toBe(cstBar1210.tokens);
+    expect(mCst.estUsd).toBe(cstBar1210.estUsd);
   });
 });

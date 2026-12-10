@@ -181,15 +181,14 @@ export function normalizeTzOffsetMinutes(raw: string | undefined): number {
   return Math.max(-840, Math.min(840, Math.round(n)));
 }
 
-function periodStartMs(period: BoardPeriod, now: number): number {
-  const hourNow = Math.floor(now / HOUR_MS) * HOUR_MS;
+function periodStartMs(period: BoardPeriod, curDay: number): number {
   switch (period) {
     case "today":
-      return hourNow - 23 * HOUR_MS;
+      return curDay;
     case "7d":
-      return hourNow - 7 * DAY_MS + HOUR_MS;
+      return curDay - 6 * DAY_MS;
     case "30d":
-      return hourNow - 30 * DAY_MS + HOUR_MS;
+      return curDay - 29 * DAY_MS;
   }
 }
 
@@ -288,9 +287,10 @@ export async function buildBoardPayload(params: {
         );
 
   const activeMemberIds = new Set(members.map((m) => m.id));
-  const rawStartMs = periodStartMs(period, now);
-  const startMs = trackingStartAt !== null ? Math.max(rawStartMs, trackingStartAt) : rawStartMs;
   const curDay = localDayStartMs(now, tzShiftMs);
+  const rawStartMs = periodStartMs(period, curDay);
+  const startMs = trackingStartAt !== null ? Math.max(rawStartMs, trackingStartAt) : rawStartMs;
+  const maxBucketMs = Math.min(now + HOUR_MS, curDay + DAY_MS - 1);
 
   const devicesByMember = new Map<string, MemberDeviceSummary[]>();
   for (const d of deviceRows) {
@@ -340,6 +340,7 @@ export async function buildBoardPayload(params: {
 
   for (const b of filteredBuckets) {
     if (!activeMemberIds.has(b.member_id)) continue;
+    if (b.bucket_hour_ms > maxBucketMs) continue;
 
     const inp = Number(b.input_tokens) || 0;
     const out = Number(b.output_tokens) || 0;
@@ -351,7 +352,7 @@ export async function buildBoardPayload(params: {
 
     // Populate 7-day member mini-chart data regardless of whether `today` is selected
     const bDay = localDayStartMs(b.bucket_hour_ms, tzShiftMs);
-    if (bDay >= min7dDay && bDay <= curDay + DAY_MS) {
+    if (bDay >= min7dDay && bDay <= curDay) {
       let dMap = member7dMap.get(b.member_id);
       if (!dMap) {
         dMap = new Map();
@@ -364,7 +365,7 @@ export async function buildBoardPayload(params: {
       dMap.set(bDay, curD);
     }
 
-    if (b.bucket_hour_ms < startMs || b.bucket_hour_ms > now + HOUR_MS) continue;
+    if (b.bucket_hour_ms < startMs) continue;
 
     const isCli = b.source === "cli";
     const mAcc = accByMember.get(b.member_id) ?? {
@@ -587,7 +588,7 @@ export async function buildBoardPayload(params: {
       source: dynamicPricing.snapshot?.source ?? "builtin",
       modelCount: dynamicPricing.snapshot?.modelCount ?? 0,
     },
-    serverVersion: "0.1.1",
+    serverVersion: "0.1.3",
     period,
     sourceFilter,
     generatedAt: now,
@@ -667,19 +668,22 @@ function buildTrendSeries(
     weeklyMap.set(w, makePoint(w, `${formatShiftedShortDay(w, tzShiftMs)}~`));
   }
 
+  const maxBucketMs = Math.min(now + HOUR_MS, curDay + DAY_MS - 1);
+
   const addBucket = (pt: MutablePoint, memberId: string, tok: number, usd: number, fam: ModelFamily) => {
     pt.tokens += tok;
-    pt.estUsd = round4(pt.estUsd + usd);
+    pt.estUsd += usd;
     if (fam === "gemini") pt.geminiTokens += tok;
     else pt.thirdPartyTokens += tok;
     const m = pt.memberMap.get(memberId) ?? { tokens: 0, estUsd: 0 };
     m.tokens += tok;
-    m.estUsd = round4(m.estUsd + usd);
+    m.estUsd += usd;
     pt.memberMap.set(memberId, m);
   };
 
   for (const b of buckets) {
     if (!activeMemberIds.has(b.member_id)) continue;
+    if (b.bucket_hour_ms > maxBucketMs) continue;
     const tok =
       (Number(b.input_tokens) || 0) +
       (Number(b.output_tokens) || 0) +
@@ -704,12 +708,13 @@ function buildTrendSeries(
   }
 
   const finalize = (m: Map<number, MutablePoint>): TrendPoint[] =>
-    Array.from(m.values()).map(({ memberMap, ...rest }) => ({
+    Array.from(m.values()).map(({ memberMap, estUsd, ...rest }) => ({
       ...rest,
+      estUsd: round4(estUsd),
       byMember: Array.from(memberMap.entries()).map(([memberId, v]) => ({
         memberId,
         tokens: v.tokens,
-        estUsd: v.estUsd,
+        estUsd: round4(v.estUsd),
       })),
     }));
 

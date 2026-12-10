@@ -304,7 +304,7 @@ export async function refreshDynamicPricing(
     res = await fetcher(OPENROUTER_MODELS_URL, {
       headers: {
         Accept: "application/json",
-        "User-Agent": "agy-board/0.1.2",
+        "User-Agent": "agy-board/0.1.3",
       },
       signal: controller.signal,
     });
