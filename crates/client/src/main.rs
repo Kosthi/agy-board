@@ -13,7 +13,9 @@ use crate::config::{
     ClientConfig, account_ledger_path, client_config_path, get_or_create_device_id, now_ms,
     read_json_opt, resolve_home_dir, synced_hashes_path, write_json_atomic,
 };
-use crate::hook::{inspect_hooks, install_hooks, run_hook_event, uninstall_hooks};
+use crate::hook::{
+    inspect_hooks, install_hooks, run_hook_event, uninstall_hooks, wait_for_trailing_sync,
+};
 use crate::quota::{AgyProbeOutcome, probe_agy_usage_cli, read_cached_quota_for_sync};
 use crate::sync::{
     build_sync_bundle, create_member_invite, execute_sync, fetch_board_summary,
@@ -59,7 +61,16 @@ fn run(cli: Cli, home: &Path) -> Result<(), String> {
             refresh_quota,
             dry_run,
             bg,
-        } => cmd_sync(home, full, refresh_quota, dry_run, bg),
+            trailing_due_ms,
+        } => {
+            // Trailing sync scheduled by a throttled hook: wait out the window, skip if another sync ran
+            if let Some(due_ms) = trailing_due_ms
+                && !wait_for_trailing_sync(home, due_ms)
+            {
+                return Ok(());
+            }
+            cmd_sync(home, full, refresh_quota, dry_run, bg)
+        }
         Commands::Hook { action } => cmd_hook(home, action),
         Commands::Invite {
             name,
