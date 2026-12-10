@@ -124,9 +124,18 @@ export interface SharedPoolStatus {
   family: ModelFamily;
   window: "5h" | "weekly";
   remainingPct: number | null;
+  /** 100 - remainingPct: everything used this cycle. */
   consumedPct: number | null;
   previousPct: number | null;
+  /** The attributable drop: equals consumedPct, except in a partial cycle (baseline reading - remainingPct). */
   dropPct: number | null;
+  /**
+   * The cycle began before trackingStartAt, so usage before that was never received: only the drop
+   * since the first reading at/after trackingStartAt (baselineObservedAt) is attributed.
+   */
+  partialCycle: boolean;
+  /** Partial cycles: when the baseline reading was taken (null until one at/after trackingStartAt arrives). */
+  baselineObservedAt: number | null;
   resetAt: number | null;
   observedAt: number | null;
   cycleTokens: number;
@@ -385,6 +394,7 @@ export async function upsertMemberQuotaAndCycles(
   memberId: string,
   parsed: ParsedQuotaSnapshot,
   now: number,
+  trackingStartAt: number | null,
 ): Promise<void> {
   // A pool missing from this report keeps its older value AND its older observation time, so the
   // row-level observed_at (last report) never makes a stale pool value look freshly read.
@@ -487,15 +497,16 @@ export async function upsertMemberQuotaAndCycles(
       (sameResetWindow(prev.reset_at, consensus.resetAt) ||
         (!prev.reset_at && prev.remaining_pct >= 99.5 && consensus.resetAt !== null));
 
-    let startPct = 100;
     let remainingPct = consensus.remainingPct;
     let previousPct: number | null = null;
     let startedAt = consensus.observedAt;
     let resetAt = consensus.resetAt;
     let observedAt = consensus.observedAt;
+    // Baseline reading: a new cycle's first reading
+    let startPct = consensus.remainingPct;
+    let baselineObservedAt = consensus.observedAt;
 
     if (sameCycle && prev) {
-      startPct = Math.max(prev.start_pct, consensus.remainingPct, 100);
       startedAt = prev.started_at;
       resetAt = consensus.resetAt ?? prev.reset_at;
       // Monotonic min within the cycle, stored together with the time that minimum was read
@@ -507,21 +518,38 @@ export async function upsertMemberQuotaAndCycles(
       observedAt = lower.observedAt || consensus.observedAt;
       previousPct =
         remainingPct < prev.remaining_pct ? prev.remaining_pct : prev.previous_pct;
+      // Keep the cycle's baseline unless it predates trackingStartAt (or was never recorded). Then use the
+      // earliest reading known at/after trackingStartAt: the stored one if it qualifies, else this one.
+      const prevBaselineAt =
+        prev.baseline_observed_at !== null && prev.baseline_observed_at !== undefined
+          ? Number(prev.baseline_observed_at)
+          : null;
+      if (prevBaselineAt !== null && (trackingStartAt === null || prevBaselineAt >= trackingStartAt)) {
+        startPct = prev.start_pct;
+        baselineObservedAt = prevBaselineAt;
+      } else if (trackingStartAt !== null && Number(prev.observed_at) >= trackingStartAt) {
+        startPct = prev.remaining_pct;
+        baselineObservedAt = Number(prev.observed_at);
+      } else {
+        startPct = remainingPct;
+        baselineObservedAt = observedAt;
+      }
     }
 
     stmts.push(
       db
         .prepare(
           `INSERT INTO quota_pool_cycles (
-            pool, reset_at, start_pct, remaining_pct, previous_pct, started_at, observed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            pool, reset_at, start_pct, remaining_pct, previous_pct, started_at, observed_at, baseline_observed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (pool) DO UPDATE SET
             reset_at = excluded.reset_at,
             start_pct = excluded.start_pct,
             remaining_pct = excluded.remaining_pct,
             previous_pct = excluded.previous_pct,
             started_at = excluded.started_at,
-            observed_at = excluded.observed_at`,
+            observed_at = excluded.observed_at,
+            baseline_observed_at = excluded.baseline_observed_at`,
         )
         .bind(
           spec.id,
@@ -531,6 +559,7 @@ export async function upsertMemberQuotaAndCycles(
           previousPct,
           startedAt,
           observedAt,
+          baselineObservedAt,
         ),
     );
   }
@@ -679,9 +708,10 @@ export function buildSharedQuotaOverview(params: {
   cycles: readonly QuotaPoolCycleRow[];
   buckets: readonly UsageBucketRow[];
   dynamicRates?: DynamicRatesMap;
+  trackingStartAt: number | null;
   now: number;
 }): SharedQuotaOverview {
-  const { members, snapshots, cycles, buckets, dynamicRates, now } = params;
+  const { members, snapshots, cycles, buckets, dynamicRates, trackingStartAt, now } = params;
   const activeMemberIds = new Set(members.map((m) => m.id));
   // Removed members can no longer sync, but what they already used this cycle is part of the official
   // drop: keep it in the pool totals (shown as removed) instead of re-assigning it to everyone else.
@@ -717,6 +747,8 @@ export function buildSharedQuotaOverview(params: {
         consumedPct: null,
         previousPct: null,
         dropPct: null,
+        partialCycle: false,
+        baselineObservedAt: null,
         resetAt: null,
         observedAt: null,
         cycleTokens: 0,
@@ -761,7 +793,8 @@ export function buildSharedQuotaOverview(params: {
     let resetAt = consensus.resetAt;
     let observedAt = consensus.observedAt;
     let previousPct: number | null = null;
-    let startPct = 100;
+    // The stored row when it describes the current cycle (it carries the cycle's baseline reading)
+    let currentCycle: QuotaPoolCycleRow | null = null;
 
     if (storedCycle) {
       const cycleExpired = Boolean(storedCycle.reset_at && storedCycle.reset_at <= now);
@@ -777,13 +810,13 @@ export function buildSharedQuotaOverview(params: {
         observedAt = lower.observedAt || observedAt;
         resetAt = resetAt ?? storedCycle.reset_at;
         previousPct = storedCycle.previous_pct;
-        startPct = storedCycle.start_pct || 100;
+        currentCycle = storedCycle;
       } else if (remainingPct === null) {
         remainingPct = cycleExpired ? 100 : storedCycle.remaining_pct;
         resetAt = cycleExpired ? null : storedCycle.reset_at;
         previousPct = cycleExpired ? null : storedCycle.previous_pct;
-        startPct = storedCycle.start_pct || 100;
         observedAt = storedCycle.observed_at;
+        if (!cycleExpired) currentCycle = storedCycle;
       }
     }
 
@@ -793,26 +826,49 @@ export function buildSharedQuotaOverview(params: {
 
     const consumedPct =
       remainingPct !== null ? round1(Math.max(0, 100 - remainingPct)) : null;
-    const dropPct =
-      remainingPct !== null ? round1(Math.max(0, startPct - remainingPct)) : null;
 
     // Official reset window start: [resetAt - windowMs, observedAt]
     const cycleAnchor = resetAt && resetAt > now ? resetAt : observedAt ?? now;
-    const cycleStartHourMs = Math.floor((cycleAnchor - windowMs) / HOUR_MS) * HOUR_MS;
+    const cycleStartMs = cycleAnchor - windowMs;
+    // A cycle that began before trackingStartAt (e.g. the first one after deploying) used quota we have no
+    // usage for. Only the drop since the first reading at/after trackingStartAt can be attributed, against
+    // usage from that reading's hour on. Until such a reading arrives, nothing is attributed.
+    const partialCycle =
+      trackingStartAt !== null && resetAt !== null && resetAt > now && cycleStartMs < trackingStartAt;
+    let baselineObservedAt: number | null = null;
+    let startPct: number | null = 100;
+    if (partialCycle) {
+      const storedAt = currentCycle?.baseline_observed_at;
+      if (currentCycle && storedAt !== null && storedAt !== undefined && Number(storedAt) >= trackingStartAt) {
+        baselineObservedAt = Number(storedAt);
+        startPct = Number(currentCycle.start_pct);
+      } else if (currentCycle && Number(currentCycle.observed_at) >= trackingStartAt) {
+        // Baseline predates a later-moved trackingStartAt: the stored reading is the earliest known since
+        // (the next write stores the same choice)
+        baselineObservedAt = Number(currentCycle.observed_at);
+        startPct = Number(currentCycle.remaining_pct);
+      } else {
+        startPct = remainingPct;
+      }
+    }
+    const dropPct =
+      remainingPct !== null && startPct !== null ? round1(Math.max(0, startPct - remainingPct)) : null;
+    const usageStartMs = partialCycle ? (baselineObservedAt ?? trackingStartAt) : cycleStartMs;
+    const usageStartHourMs = Math.floor(usageStartMs / HOUR_MS) * HOUR_MS;
     // remainingPct only reflects usage up to the moment it was read; anything later belongs to the
     // next reading. Buckets are hourly, so the hour containing observedAt is kept (≤1h of slack) —
     // dropping it would lose all usage of a cycle that started within that hour.
     const usageEndHourMs =
       observedAt !== null ? Math.floor(observedAt / HOUR_MS) * HOUR_MS : now + HOUR_MS;
 
-    // Aggregate same-family usage per member within [cycleStartHourMs, usageEndHourMs]
+    // Aggregate same-family usage per member within [usageStartHourMs, usageEndHourMs]
     const perMember = new Map<string, { tokens: number; usd: number }>();
     let totalFamilyUsd = 0;
     let totalFamilyTokens = 0;
 
     for (const b of buckets) {
       if (!countedMemberIds.has(b.member_id)) continue;
-      if (b.bucket_hour_ms < cycleStartHourMs || b.bucket_hour_ms > usageEndHourMs) continue;
+      if (b.bucket_hour_ms < usageStartHourMs || b.bucket_hour_ms > usageEndHourMs) continue;
       if (classifyModelFamily(b.model) !== spec.family) continue;
 
       const inp = Number(b.input_tokens) || 0;
@@ -847,9 +903,10 @@ export function buildSharedQuotaOverview(params: {
     }
 
     let reconciliationStatus: PoolReconciliationStatus;
-    if (remainingPct === null || consumedPct === null) {
+    if (remainingPct === null || dropPct === null) {
       reconciliationStatus = "unconfigured";
-    } else if (consumedPct <= 0.1) {
+    } else if (dropPct <= 0.1) {
+      // Nothing to attribute (in a partial cycle the pool may still show quota used before tracking began)
       reconciliationStatus = "idle";
     } else if (totalFamilyTokens === 0 && totalFamilyUsd === 0) {
       // Official quota dropped, yet ZERO tokens were reported by any member in this family pool!
@@ -860,19 +917,19 @@ export function buildSharedQuotaOverview(params: {
       reconciliationStatus = "reconciled";
     }
 
-    // Implied 100% total pool capacity when official consumedPct >= 0.5% and usage > 0
+    // Implied 100% total pool capacity when the attributable drop >= 0.5% and usage > 0
     let usdPerPct: number | null = null;
     let impliedTotalPoolUsd: number | null = null;
     let tokensPerPct: number | null = null;
     let impliedTotalPoolTokens: number | null = null;
-    if (consumedPct !== null && consumedPct >= 0.5 && totalFamilyUsd > 0) {
-      usdPerPct = round4(totalFamilyUsd / consumedPct);
+    if (dropPct !== null && dropPct >= 0.5 && totalFamilyUsd > 0) {
+      usdPerPct = round4(totalFamilyUsd / dropPct);
       impliedTotalPoolUsd = round2(usdPerPct * 100);
-      tokensPerPct = Math.round(totalFamilyTokens / consumedPct);
+      tokensPerPct = Math.round(totalFamilyTokens / dropPct);
       impliedTotalPoolTokens = Math.round(tokensPerPct * 100);
     }
 
-    const effectiveDrop = consumedPct ?? dropPct ?? 0;
+    const effectiveDrop = dropPct ?? 0;
     const shareOf = (m: MemberRow, removed: boolean): SharedPoolMemberShare => {
       const u = perMember.get(m.id) ?? { tokens: 0, usd: 0 };
       const ratio =
@@ -907,7 +964,9 @@ export function buildSharedQuotaOverview(params: {
       remainingPct,
       consumedPct,
       previousPct,
-      dropPct: effectiveDrop,
+      dropPct,
+      partialCycle,
+      baselineObservedAt,
       resetAt: resetAt && resetAt > now ? resetAt : null,
       observedAt,
       cycleTokens: totalFamilyTokens,

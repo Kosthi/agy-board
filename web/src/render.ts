@@ -147,8 +147,13 @@ function renderQuotaMiniCell(
   const tone = quotaTone(pct);
   const pctStr = pct !== null ? `${Math.round(pct)}%` : "—";
   const widthPct = pct !== null ? Math.max(2, Math.min(100, pct)) : 0;
+  const dropHint = pool?.partialCycle
+    ? ` (本周期已用 ${(pool.consumedPct ?? 0).toFixed(1)}%，${pool.dropPct ? `起算后掉点 -${pool.dropPct.toFixed(1)}%` : "起算后未掉点"})`
+    : pool?.dropPct
+      ? ` (周期掉点 -${pool.dropPct.toFixed(1)}%)`
+      : "";
   return `
-    <div class="mq-cell" title="${escapeHtml(pool?.label || prefix)} · ${pct !== null ? `${pct.toFixed(1)}%` : "未采集"}${pool?.dropPct ? ` (周期掉点 -${pool.dropPct.toFixed(1)}%)` : ""}">
+    <div class="mq-cell" title="${escapeHtml(pool?.label || prefix)} · ${pct !== null ? `${pct.toFixed(1)}%` : "未采集"}${dropHint}">
       <div class="mq-cell-top">
         <span>${escapeHtml(prefix)}${cd ? ` ${escapeHtml(cd)}` : ""}</span>
         <span class="mq-pct ${tone}">${pctStr}</span>
@@ -276,7 +281,20 @@ function renderExpandedMemberDetail(
                 : `read ${formatRelativeAgo(p.observedAt, now, "en")}`
             }`
           : "";
-      const capHint = `${p.impliedTotalPoolUsd ? ` · 100%≈${formatUsd(p.impliedTotalPoolUsd)}` : ""}${readHint}`;
+      // Cycles that began before tracking start only attribute the drop since their baseline reading
+      const baselineHint =
+        p.partialCycle && (p.consumedPct ?? 0) > 0
+          ? ` · ${
+              p.baselineObservedAt !== null
+                ? zh
+                  ? `自 ${formatResetClockHint(p.baselineObservedAt, true)} 读数起分摊`
+                  : `attributed since ${formatResetClockHint(p.baselineObservedAt, true)} reading`
+                : zh
+                  ? "待起算后首次读数"
+                  : "awaiting first reading since tracking start"
+            }`
+          : "";
+      const capHint = `${p.impliedTotalPoolUsd ? ` · 100%≈${formatUsd(p.impliedTotalPoolUsd)}` : ""}${readHint}${baselineHint}`;
       return `
         <div style="margin-bottom:4px">
           <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px">
@@ -973,7 +991,15 @@ export function renderApp(state: UiState): string {
       ? zh
         ? "周池暂无读数"
         : "No weekly reading"
-      : `${zh ? "周池已用" : "Wk used"} ${weeklyUsedParts.map((x) => `${x.label} ${(x.p?.consumedPct ?? 0).toFixed(1)}%`).join(" · ")}`;
+      : `${zh ? "周池已用" : "Wk used"} ${weeklyUsedParts
+          .map((x) => {
+            const used = `${x.label} ${(x.p?.consumedPct ?? 0).toFixed(1)}%`;
+            if (!x.p?.partialCycle) return used;
+            // Cycle began before tracking start: say how much of it can be attributed
+            const since = (x.p.dropPct ?? 0).toFixed(1);
+            return zh ? `${used}（起算后 ${since}%）` : `${used} (${since}% since tracking start)`;
+          })
+          .join(" · ")}`;
 
   // Overall quota & reconciliation status for KPI Card 3 ("是不是都统计到位了")
   const sq = board.sharedQuota;
@@ -1001,10 +1027,28 @@ export function renderApp(state: UiState): string {
       ? `等待 ${missingNames || "离线成员"} 同步至额度采样点后完成 100% 核对`
       : `Waiting for ${missingNames || "members"} to sync up to quota timestamp`;
   } else if (sq.reconciliationStatus === "idle") {
-    statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 满额未消耗 (100%)" : "✓ Full (100%)"}</span>`;
-    reconciliationSub = zh
-      ? `本轮官方周限额尚未掉点（在线 ${board.summary.onlineCount}/${board.summary.memberCount}）`
-      : "0% official pool drop in current cycle";
+    // In a cycle that began before tracking start, "idle" means no drop since then, not a full pool
+    const evalUiPools = [gw, tpw].some((p) => p?.remainingPct !== null && p?.remainingPct !== undefined)
+      ? [gw, tpw]
+      : [g5, tp5];
+    const partialPool = evalUiPools.find((p) => p?.partialCycle && (p.consumedPct ?? 0) > 0.1);
+    if (partialPool) {
+      const usedBefore = (partialPool.consumedPct ?? 0).toFixed(1);
+      statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 起算后未消耗" : "✓ No drop since tracking start"}</span>`;
+      reconciliationSub =
+        partialPool.baselineObservedAt === null
+          ? zh
+            ? "本周期始于统计起算之前，等起算后的首次额度读数到了，之后的掉点才参与分摊"
+            : "Cycle began before tracking start; drops count from the first quota reading after it"
+          : zh
+            ? `本周期始于统计起算之前，起算前已用的 ${usedBefore}% 不参与分摊`
+            : `Cycle began before tracking start; the ${usedBefore}% used before is not attributed`;
+    } else {
+      statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 满额未消耗 (100%)" : "✓ Full (100%)"}</span>`;
+      reconciliationSub = zh
+        ? `本轮官方周限额尚未掉点（在线 ${board.summary.onlineCount}/${board.summary.memberCount}）`
+        : "0% official pool drop in current cycle";
+    }
   } else {
     statusBadge = `<span class="ntag ntag-good">${zh ? `✓ 全员统计到位 (${sq.coveredMembers}/${sq.memberCount})` : `✓ Reconciled (${sq.coveredMembers}/${sq.memberCount})`}</span>`;
     reconciliationSub = activeImpliedPool?.impliedTotalPoolUsd

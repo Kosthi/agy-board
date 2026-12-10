@@ -285,6 +285,7 @@ export async function buildBoardPayload(params: {
     cycles,
     buckets: allBucketsUnfiltered,
     dynamicRates,
+    trackingStartAt,
     now,
   });
 

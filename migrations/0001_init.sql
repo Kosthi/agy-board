@@ -92,7 +92,10 @@ CREATE TABLE IF NOT EXISTS quota_pool_cycles (
   remaining_pct REAL NOT NULL,
   previous_pct REAL,
   started_at INTEGER NOT NULL,
-  observed_at INTEGER NOT NULL
+  observed_at INTEGER NOT NULL,
+  -- 基线读数时间（start_pct 即该时刻的余量）：周期的首次读数；早于统计起算时间时，换成起算后的首次读数。
+  -- 只有始于起算时间之前的周期按它分摊（起算前的用量没有上报），其余周期从 100% 起算
+  baseline_observed_at INTEGER
 );
 
 -- Web 账号密码认证表（PBKDF2-HMAC-SHA256 + 随机盐）

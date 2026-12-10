@@ -1076,6 +1076,10 @@ interface PoolShareView {
 interface PoolView {
   pool: string;
   remainingPct: number | null;
+  consumedPct: number | null;
+  dropPct: number | null;
+  partialCycle: boolean;
+  baselineObservedAt: number | null;
   observedAt: number | null;
   reconciliationStatus: string;
   coveredMembers: number;
@@ -1390,5 +1394,81 @@ describe("personal weekly pool source", () => {
     expect(m("Alice")).toMatchObject({ weeklyPoolSource: "gemini-weekly", weeklyPoolDropSharePct: 10 });
     expect(m("Bob")).toMatchObject({ weeklyPoolSource: "3p-weekly", weeklyPoolDropSharePct: 30 });
     expect(m("Carol")).toMatchObject({ weeklyPoolSource: null, weeklyPoolDropSharePct: 0 });
+  });
+});
+
+describe("cycles that began before trackingStartAt", () => {
+  it("attributes only the drop since the first reading after trackingStartAt, against usage from that reading on", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const now = Date.now();
+    const thisHour = Math.floor(now / HOUR) * HOUR;
+    // Tracking began a day ago, inside a weekly cycle that started 4 days ago
+    const trackingStartAt = thisHour - 24 * HOUR;
+    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt })).status).toBe(200);
+    const weeklyReset = new Date(now + 3 * DAY).toISOString();
+    const weekly = (observedAt: number, remainingFraction: number) => ({
+      source: "agy-usage-cli",
+      observedAt,
+      buckets: { "gemini-weekly": { remainingFraction, resetTime: weeklyReset } },
+    });
+    const firstReadAt = now - 6 * HOUR;
+
+    // Alice used $2 after tracking began but before the first reading; that drop is part of the baseline
+    await syncAs(env, alice, {
+      subscriptionQuota: weekly(firstReadAt, 0.6),
+      buckets: [carbonBucket(trackingStartAt + HOUR, 2)],
+    });
+    let gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({
+      consumedPct: 40,
+      dropPct: 0,
+      partialCycle: true,
+      baselineObservedAt: firstReadAt,
+      reconciliationStatus: "idle",
+    });
+
+    // Bob then used $1; the weekly pool fell 60% -> 50%. The 5h window began after tracking start: full cycle.
+    const bobReadAt = now - 60_000;
+    await syncAs(env, bob, {
+      subscriptionQuota: {
+        ...weekly(bobReadAt, 0.5),
+        buckets: {
+          "gemini-weekly": { remainingFraction: 0.5, resetTime: weeklyReset },
+          "gemini-5h": { remainingFraction: 0.8, resetTime: new Date(now + 4 * HOUR).toISOString() },
+        },
+      },
+      buckets: [carbonBucket(Math.floor(bobReadAt / HOUR) * HOUR, 1)],
+    });
+    let board = await boardFor(env, alice);
+    gw = poolOf(board, "gemini-weekly");
+    expect(gw).toMatchObject({ consumedPct: 50, dropPct: 10, partialCycle: true, reconciliationStatus: "reconciled" });
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(10);
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(0);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+    const g5 = poolOf(board, "gemini-5h");
+    expect(g5).toMatchObject({ consumedPct: 20, dropPct: 20, partialCycle: false, baselineObservedAt: null });
+    expect(shareOf(g5, "Bob").attributedDropPct).toBe(20);
+
+    // Saving other settings leaves the cycle alone
+    expect((await adminCall(env, "POST", "/api/admin/settings", { boardTitle: "Family" })).status).toBe(200);
+    expect(shareOf(poolOf(await boardFor(env, alice), "gemini-weekly"), "Bob").attributedDropPct).toBe(10);
+
+    // Start moved past the baseline but not past Bob's reading: that reading becomes the baseline
+    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: thisHour - HOUR })).status).toBe(200);
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: bobReadAt, reconciliationStatus: "idle" });
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
+
+    // Start moved past every reading: nothing is attributed until the next one, which becomes the baseline
+    const latestStart = Date.now();
+    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: latestStart })).status).toBe(200);
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: null });
+    const nextReadAt = Date.now();
+    await syncAs(env, alice, { subscriptionQuota: weekly(nextReadAt, 0.45) });
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ consumedPct: 55, dropPct: 0, partialCycle: true, baselineObservedAt: nextReadAt });
   });
 });

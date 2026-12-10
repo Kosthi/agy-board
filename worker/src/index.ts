@@ -628,7 +628,7 @@ app.post("/api/sync", async (c) => {
   if (!pausedByAccountMismatch && body.subscriptionQuota) {
     const parsedQuota = parseIncomingSubscriptionQuota(body.subscriptionQuota, now);
     if (parsedQuota) {
-      await upsertMemberQuotaAndCycles(c.env.DB, member.id, parsedQuota, now);
+      await upsertMemberQuotaAndCycles(c.env.DB, member.id, parsedQuota, now, trackingStartAt);
       quotaUpdated = true;
     }
   }

@@ -54,9 +54,15 @@ export interface SharedPoolStatus {
   family: "gemini" | "thirdParty";
   window: "5h" | "weekly";
   remainingPct: number | null;
+  /** 100 - remainingPct: everything used this cycle. */
   consumedPct: number | null;
   previousPct: number | null;
+  /** The attributable drop: equals consumedPct, except in a partial cycle (baseline reading - remainingPct). */
   dropPct: number | null;
+  /** The cycle began before trackingStartAt: only the drop since baselineObservedAt is attributed. */
+  partialCycle: boolean;
+  /** Partial cycles: when the baseline reading was taken (null until one at/after trackingStartAt arrives). */
+  baselineObservedAt: number | null;
   resetAt: number | null;
   observedAt: number | null;
   cycleTokens: number;

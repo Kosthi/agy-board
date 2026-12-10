@@ -63,11 +63,19 @@ export interface MemberQuotaSnapshotRow {
 export interface QuotaPoolCycleRow {
   pool: string;
   reset_at: number | null;
+  /** Remaining % at `baseline_observed_at` (the cycle's baseline reading). */
   start_pct: number;
   remaining_pct: number;
   previous_pct: number | null;
   started_at: number;
   observed_at: number;
+  /**
+   * Time of the baseline reading: the cycle's first reading, replaced by the first one at/after
+   * trackingStartAt when it predates it. Only cycles that began before trackingStartAt use it
+   * (their earlier usage was never received); other cycles start from 100%.
+   * NULL on rows written before this column existed.
+   */
+  baseline_observed_at: number | null;
 }
 
 export interface WebUserRow {
@@ -159,7 +167,8 @@ export const INIT_STATEMENTS: readonly string[] = [
     remaining_pct REAL NOT NULL,
     previous_pct REAL,
     started_at INTEGER NOT NULL,
-    observed_at INTEGER NOT NULL
+    observed_at INTEGER NOT NULL,
+    baseline_observed_at INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS web_users (
     id TEXT PRIMARY KEY,
@@ -208,6 +217,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     "ALTER TABLE member_quota_snapshots ADD COLUMN gemini_weekly_observed_at INTEGER",
     "ALTER TABLE member_quota_snapshots ADD COLUMN third_party_5h_observed_at INTEGER",
     "ALTER TABLE member_quota_snapshots ADD COLUMN third_party_weekly_observed_at INTEGER",
+    "ALTER TABLE quota_pool_cycles ADD COLUMN baseline_observed_at INTEGER",
   ]) {
     try {
       await db.prepare(alterSql).run();
