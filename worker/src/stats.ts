@@ -246,9 +246,12 @@ export async function buildBoardPayload(params: {
   const lookbackStart =
     trackingStartAt !== null ? Math.max(rawLookbackStart, trackingStartAt) : rawLookbackStart;
 
-  const [membersRes, bucketsRes, snapsRes, cyclesRes, devicesRes] = await Promise.all([
+  const [membersRes, removedMembersRes, bucketsRes, snapsRes, cyclesRes, devicesRes] = await Promise.all([
     db
       .prepare("SELECT * FROM members WHERE active = 1 ORDER BY created_at ASC")
+      .all<MemberRow>(),
+    db
+      .prepare("SELECT * FROM members WHERE active = 0 ORDER BY created_at ASC")
       .all<MemberRow>(),
     db
       .prepare("SELECT * FROM usage_buckets WHERE bucket_hour_ms >= ?")
@@ -264,6 +267,7 @@ export async function buildBoardPayload(params: {
   ]);
 
   const members = membersRes.results ?? [];
+  const removedMembers = removedMembersRes.results ?? [];
   const allBucketsUnfiltered = bucketsRes.results ?? [];
   const snapshots = snapsRes.results ?? [];
   const cycles = cyclesRes.results ?? [];
@@ -272,6 +276,7 @@ export async function buildBoardPayload(params: {
   // Shared quota consensus always uses full family usage across both surfaces
   const sharedQuota = buildSharedQuotaOverview({
     members,
+    removedMembers,
     snapshots,
     cycles,
     buckets: allBucketsUnfiltered,

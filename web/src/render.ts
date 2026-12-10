@@ -243,9 +243,18 @@ function renderExpandedMemberDetail(
       const sh = p.memberShares.find((s) => s.memberId === m.id);
       const uPct = sh?.usageSharePct ?? 0;
       const dPct = sh?.attributedDropPct ?? 0;
-      const capHint = p.impliedTotalPoolUsd
-        ? ` · 100%≈${formatUsd(p.impliedTotalPoolUsd)}`
-        : "";
+      // Shares only count usage up to the quota reading; later usage waits for the next reading
+      const readHint =
+        p.observedAt && (p.consumedPct ?? 0) > 0
+          ? ` · ${
+              zh
+                ? now - p.observedAt < 60_000
+                  ? "刚刚读数"
+                  : `读数 ${formatRelativeAgo(p.observedAt, now, "zh")}`
+                : `read ${formatRelativeAgo(p.observedAt, now, "en")}`
+            }`
+          : "";
+      const capHint = `${p.impliedTotalPoolUsd ? ` · 100%≈${formatUsd(p.impliedTotalPoolUsd)}` : ""}${readHint}`;
       return `
         <div style="margin-bottom:4px">
           <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px">
@@ -968,6 +977,41 @@ export function renderApp(state: UiState): string {
           .join("")
       : `<div class="ribbon-seg" style="width:100%;background:var(--surface-strong)"></div>`;
 
+  // Removed members' in-cycle usage still explains part of each pool's drop: show where it went,
+  // otherwise current members' shares visibly fall short of the pool's used percentage.
+  // Keyed by member id: names are not unique, two removed "Carol"s must not merge.
+  const removedShares = new Map<string, { name: string; parts: string[] }>();
+  for (const p of board.sharedQuota.pools) {
+    for (const sh of p.memberShares) {
+      if (!sh.removed || sh.attributedDropPct <= 0) continue;
+      const poolLabel = `${p.family === "gemini" ? "Gemini" : "Claude"} ${p.window === "5h" ? "5h" : zh ? "周" : "Wk"}`;
+      const entry = removedShares.get(sh.memberId) ?? { name: sh.memberName, parts: [] };
+      entry.parts.push(`${poolLabel} ${sh.attributedDropPct.toFixed(1)}%`);
+      removedShares.set(sh.memberId, entry);
+    }
+  }
+  const removedSharesNote =
+    removedShares.size > 0
+      ? `<div class="mono" style="font-size:11px;color:var(--muted);padding:8px 14px 10px">${escapeHtml(
+          zh
+            ? `已移除成员本周期的用量仍计入分摊：${[...removedShares.values()].map((r) => `${r.name}（${r.parts.join("、")}）`).join("；")}`
+            : `Removed members' usage this cycle still counts: ${[...removedShares.values()].map((r) => `${r.name} (${r.parts.join(", ")})`).join("; ")}`,
+        )}</div>`
+      : "";
+  // Weekly estimates are only as fresh as the oldest reading behind a weekly pool that has a drop
+  const weeklyReadTimes = sq.configured
+    ? [gw, tpw].flatMap((p) => (p?.observedAt && (p.consumedPct ?? 0) > 0 ? [p.observedAt] : []))
+    : [];
+  const weeklyReadAt = weeklyReadTimes.length > 0 ? Math.min(...weeklyReadTimes) : null;
+  const weeklyReadHint =
+    weeklyReadAt === null
+      ? ""
+      : zh
+        ? now - weeklyReadAt < 60_000
+          ? " · 周池估算截至刚刚读数"
+          : ` · 周池估算截至 ${formatRelativeAgo(weeklyReadAt, now, "zh")}的读数`
+        : ` · Wk estimates as of reading ${formatRelativeAgo(weeklyReadAt, now, "en")}`;
+
   const ribbonLegend =
     activeShareMembers.length > 0
       ? activeShareMembers
@@ -1298,7 +1342,7 @@ export function renderApp(state: UiState): string {
             <div class="panel-head">
               <div class="panel-title-wrap">
                 <h2 class="panel-h2">${zh ? "成员配额与已上报用量" : "Member Quota & Reported Usage"}</h2>
-                <span class="panel-caption">${zh ? `上限 ${s.maxMembers} 人${gw?.resetAt && gw.resetAt > now ? ` · 周额度 ${formatShortCd(gw.resetAt, now)} 后自动重置` : ""}（历史用量单调保留）· 点击成员展开` : `Max ${s.maxMembers} seats · monotonic history preserved · click row to expand`}</span>
+                <span class="panel-caption">${zh ? `上限 ${s.maxMembers} 人${gw?.resetAt && gw.resetAt > now ? ` · 周额度 ${formatShortCd(gw.resetAt, now)} 后自动重置` : ""}（历史用量单调保留）${weeklyReadHint} · 点击成员展开` : `Max ${s.maxMembers} seats · monotonic history preserved${weeklyReadHint} · click row to expand`}</span>
               </div>
             </div>
             <div class="ribbon-strip">
@@ -1309,6 +1353,7 @@ export function renderApp(state: UiState): string {
               </div>
             </div>
             ${memberTableContent}
+            ${removedSharesNote}
           </div>
 
           <div class="telemetry-col">

@@ -37,6 +37,8 @@ export interface SharedPoolMemberShare {
   estUsd: number;
   usageSharePct: number;
   attributedDropPct: number;
+  /** Removed from the board; their in-cycle usage still counts toward the pool total. */
+  removed?: boolean;
 }
 
 export type PoolReconciliationStatus =

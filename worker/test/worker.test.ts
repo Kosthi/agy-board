@@ -1054,3 +1054,227 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     expect(mCst.estUsd).toBe(cstBar1210.estUsd);
   });
 });
+
+// --- Shared-pool drop attribution scenarios ---
+
+const ADMIN_KEY = "secret_admin_key_123";
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+
+interface TestMember {
+  id: string;
+  token: string;
+  hash: string;
+}
+
+interface PoolShareView {
+  memberName: string;
+  attributedDropPct: number;
+  removed?: boolean;
+}
+
+interface PoolView {
+  pool: string;
+  remainingPct: number | null;
+  observedAt: number | null;
+  reconciliationStatus: string;
+  coveredMembers: number;
+  memberCount: number;
+  impliedTotalPoolUsd: number | null;
+  memberShares: PoolShareView[];
+}
+
+interface BoardView {
+  members: Array<{ name: string; personalQuotaUsedPct: number }>;
+  sharedQuota: { pools: PoolView[] };
+}
+
+async function addMember(env: Env, name: string, email: string): Promise<TestMember> {
+  const res = await app.request(
+    "https://board.example.com/api/admin/members",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN_KEY },
+      body: JSON.stringify({ name, role: "member", email }),
+    },
+    env,
+  );
+  expect(res.status).toBe(200);
+  const j = (await res.json()) as { token: string; member: { id: string; expectedEmailHash: string } };
+  return { id: j.member.id, token: j.token, hash: j.member.expectedEmailHash };
+}
+
+/** Gemini 4 Carbon input-only bucket worth `usd` dollars ($4 per 1M input tokens). */
+function carbonBucket(hourMs: number, usd: number) {
+  return {
+    hourMs,
+    source: "desktop",
+    model: "gemini-4-carbon",
+    inputTokens: Math.round(usd * 250_000),
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    thinkingTokens: 0,
+    steps: 1,
+    estUsd: usd,
+  };
+}
+
+function weeklyQuota(observedAt: number, remainingFraction: number, resetAt: number, source = "agy-usage-cli") {
+  return {
+    source,
+    observedAt,
+    buckets: { "gemini-weekly": { remainingFraction, resetTime: new Date(resetAt).toISOString() } },
+  };
+}
+
+async function syncAs(
+  env: Env,
+  m: TestMember,
+  payload: { subscriptionQuota?: unknown; buckets?: unknown[] },
+): Promise<void> {
+  const res = await app.request(
+    "https://board.example.com/api/sync",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${m.token}` },
+      body: JSON.stringify({
+        schemaVersion: 1,
+        syncMode: "delta",
+        deviceId: `dev-${m.id}`,
+        client: { kind: "cli", version: "0.1.3" },
+        account: { emailHash: m.hash, source: "desktop-app-storage", status: "verified" },
+        syncedAt: Date.now(),
+        lookbackDays: 31,
+        ...(payload.subscriptionQuota ? { subscriptionQuota: payload.subscriptionQuota } : {}),
+        buckets: payload.buckets ?? [],
+      }),
+    },
+    env,
+  );
+  expect(res.status).toBe(200);
+}
+
+async function boardFor(env: Env, m: TestMember): Promise<BoardView> {
+  const res = await app.request(
+    "https://board.example.com/api/board?period=7d",
+    { headers: { Authorization: `Bearer ${m.token}` } },
+    env,
+  );
+  expect(res.status).toBe(200);
+  return (await res.json()) as BoardView;
+}
+
+function poolOf(board: BoardView, id: string): PoolView {
+  return board.sharedQuota.pools.find((p) => p.pool === id)!;
+}
+
+function shareOf(pool: PoolView, name: string): PoolShareView {
+  return pool.memberShares.find((s) => s.memberName === name)!;
+}
+
+describe("shared-pool drop attribution", () => {
+  it("only attributes usage up to the quota reading, and a partial report keeps the pool's older reading time", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const now = Date.now();
+    const readAt = now - 3 * HOUR;
+    const readHour = Math.floor(readAt / HOUR) * HOUR;
+
+    // Alice's agy reading says 10% used, all of it her own $1: $0.50 the hour before the reading
+    // plus $0.50 inside the reading's own hour (kept, at most 1h of slack).
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(readAt, 0.9, now + 3 * DAY),
+      buckets: [carbonBucket(readHour - HOUR, 0.5), carbonBucket(readHour, 0.5)],
+    });
+    // Bob (no agy CLI) spends $3 after the reading: not part of that 10% yet.
+    await syncAs(env, bob, { buckets: [carbonBucket(Math.floor(now / HOUR) * HOUR, 3)] });
+
+    let gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw.remainingPct).toBe(90);
+    expect(gw.observedAt).toBe(readAt);
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(10);
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+    expect(gw.reconciliationStatus).toBe("reconciled");
+
+    // A later report carrying only gemini-5h must not make the old gemini-weekly value look freshly read.
+    await syncAs(env, alice, {
+      subscriptionQuota: {
+        source: "statusline",
+        observedAt: now,
+        buckets: { "gemini-5h": { remainingFraction: 0.7, resetTime: new Date(now + HOUR).toISOString() } },
+      },
+    });
+    const board = await boardFor(env, alice);
+    gw = poolOf(board, "gemini-weekly");
+    expect(gw.observedAt).toBe(readAt);
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+    expect(poolOf(board, "gemini-5h").observedAt).toBe(now);
+  });
+
+  it("keeps the time of the lowest reading when a newer report of the same cycle reads higher", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const carol = await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const readAt = now - 3 * HOUR;
+    const resetAt = now + 3 * DAY;
+
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(readAt, 0.6, resetAt),
+      buckets: [carbonBucket(Math.floor(readAt / HOUR) * HOUR - HOUR, 4)],
+    });
+    // Carol's newer report still says 70%: a stale view of the same cycle
+    await syncAs(env, carol, { subscriptionQuota: weeklyQuota(now, 0.7, resetAt, "statusline") });
+    await syncAs(env, bob, { buckets: [carbonBucket(Math.floor(now / HOUR) * HOUR, 3)] });
+
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw.remainingPct).toBe(60);
+    expect(gw.observedAt).toBe(readAt);
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(40);
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+  });
+
+  it("keeps a removed member's in-cycle usage in the pool total instead of re-assigning it", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const carol = await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const usedHour = Math.floor(now / HOUR) * HOUR - 2 * HOUR;
+
+    await syncAs(env, carol, { buckets: [carbonBucket(usedHour, 3)] });
+    await syncAs(env, bob, { buckets: [carbonBucket(usedHour, 0.5)] });
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(now, 0.6, now + 3 * DAY),
+      buckets: [carbonBucket(usedHour, 0.5)],
+    });
+
+    const removeRes = await app.request(
+      `https://board.example.com/api/admin/members/${carol.id}`,
+      { method: "DELETE", headers: { "X-Admin-Key": ADMIN_KEY } },
+      env,
+    );
+    expect(removeRes.status).toBe(200);
+
+    const board = await boardFor(env, alice);
+    expect(board.members.map((m) => m.name).sort()).toEqual(["Alice", "Bob"]);
+    const gw = poolOf(board, "gemini-weekly");
+    // Coverage and member counts only consider current members
+    expect(gw.memberCount).toBe(2);
+    expect(gw.coveredMembers).toBe(2);
+    expect(gw.reconciliationStatus).toBe("reconciled");
+    // Carol's $3 of the $4 still explains 30 of the 40 points
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(5);
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(5);
+    expect(shareOf(gw, "Carol")).toMatchObject({ removed: true, attributedDropPct: 30 });
+    expect(shareOf(gw, "Alice").removed).toBeUndefined();
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+    // Allocations cover current members only: 50% each, Alice used 5 of her 50
+    expect(board.members.find((m) => m.name === "Alice")!.personalQuotaUsedPct).toBe(10);
+  });
+});

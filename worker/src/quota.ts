@@ -39,6 +39,13 @@ export interface PoolSpec {
     | "third_party_5h_reset_at"
     | "third_party_weekly_reset_at"
   >;
+  observedCol: keyof Pick<
+    MemberQuotaSnapshotRow,
+    | "gemini_5h_observed_at"
+    | "gemini_weekly_observed_at"
+    | "third_party_5h_observed_at"
+    | "third_party_weekly_observed_at"
+  >;
 }
 
 export const POOL_SPECS: readonly PoolSpec[] = [
@@ -50,6 +57,7 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 5,
     pctCol: "gemini_5h_pct",
     resetCol: "gemini_5h_reset_at",
+    observedCol: "gemini_5h_observed_at",
   },
   {
     id: "gemini-weekly",
@@ -59,6 +67,7 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 168,
     pctCol: "gemini_weekly_pct",
     resetCol: "gemini_weekly_reset_at",
+    observedCol: "gemini_weekly_observed_at",
   },
   {
     id: "3p-5h",
@@ -68,6 +77,7 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 5,
     pctCol: "third_party_5h_pct",
     resetCol: "third_party_5h_reset_at",
+    observedCol: "third_party_5h_observed_at",
   },
   {
     id: "3p-weekly",
@@ -77,6 +87,7 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 168,
     pctCol: "third_party_weekly_pct",
     resetCol: "third_party_weekly_reset_at",
+    observedCol: "third_party_weekly_observed_at",
   },
 ];
 
@@ -103,6 +114,8 @@ export interface SharedPoolMemberShare {
   estUsd: number;
   usageSharePct: number;
   attributedDropPct: number;
+  /** Member was removed from the board; their in-cycle usage still counts toward the pool total. */
+  removed?: boolean;
 }
 
 export interface SharedPoolStatus {
@@ -158,6 +171,26 @@ export function sameResetWindow(a: number | null | undefined, b: number | null |
   if (!a && !b) return true;
   if (!a || !b) return false;
   return Math.abs(a - b) <= RESET_TOLERANCE_MS;
+}
+
+interface TimedReading {
+  pct: number;
+  observedAt: number;
+}
+
+/**
+ * Picks the lower of two readings from the same cycle and keeps the time that reading was taken,
+ * so attribution never counts usage that happened after the value it explains.
+ * Readings within 0.1 pt are the same value: keep the newer time (nothing was consumed in between).
+ */
+function pickLowerReading(a: TimedReading, b: TimedReading): TimedReading {
+  if (Math.abs(a.pct - b.pct) > 0.1) return a.pct < b.pct ? a : b;
+  return { pct: Math.min(a.pct, b.pct), observedAt: Math.max(a.observedAt, b.observedAt) };
+}
+
+/** When this pool's value in the snapshot was read (rows from before per-pool columns use the row time). */
+function snapshotPoolObservedAt(s: MemberQuotaSnapshotRow, spec: PoolSpec, now: number): number {
+  return Number(s[spec.observedCol]) || Number(s.observed_at) || now;
 }
 
 function normalizePlanTier(raw: unknown): string {
@@ -310,7 +343,9 @@ export function reconcilePoolConsensus(
     return {
       remainingPct: winner.effPct,
       resetAt: winner.rawReset,
-      observedAt: Math.max(winner.observedAt, newest.observedAt),
+      // When this value was read (ties already prefer the newest), not the newest report overall:
+      // a newer-but-higher report must not pull usage after the winner into its attribution.
+      observedAt: winner.observedAt,
     };
   }
 
@@ -351,28 +386,44 @@ export async function upsertMemberQuotaAndCycles(
   parsed: ParsedQuotaSnapshot,
   now: number,
 ): Promise<void> {
+  // A pool missing from this report keeps its older value AND its older observation time, so the
+  // row-level observed_at (last report) never makes a stale pool value look freshly read.
+  // (Pre-existing rows without per-pool times fall back to their previous row-level observed_at.)
+  const observedIfReported = (pct: number | null) => (pct !== null ? parsed.observedAt : null);
   await db
     .prepare(
       `INSERT INTO member_quota_snapshots (
         member_id, plan_tier, account_label, source,
-        gemini_5h_pct, gemini_5h_reset_at,
-        gemini_weekly_pct, gemini_weekly_reset_at,
-        third_party_5h_pct, third_party_5h_reset_at,
-        third_party_weekly_pct, third_party_weekly_reset_at,
+        gemini_5h_pct, gemini_5h_reset_at, gemini_5h_observed_at,
+        gemini_weekly_pct, gemini_weekly_reset_at, gemini_weekly_observed_at,
+        third_party_5h_pct, third_party_5h_reset_at, third_party_5h_observed_at,
+        third_party_weekly_pct, third_party_weekly_reset_at, third_party_weekly_observed_at,
         observed_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (member_id) DO UPDATE SET
         plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE member_quota_snapshots.plan_tier END,
         account_label = CASE WHEN excluded.account_label != '' THEN excluded.account_label ELSE member_quota_snapshots.account_label END,
         source = excluded.source,
         gemini_5h_pct = COALESCE(excluded.gemini_5h_pct, member_quota_snapshots.gemini_5h_pct),
         gemini_5h_reset_at = CASE WHEN excluded.gemini_5h_pct IS NOT NULL THEN excluded.gemini_5h_reset_at ELSE member_quota_snapshots.gemini_5h_reset_at END,
+        gemini_5h_observed_at = CASE WHEN excluded.gemini_5h_pct IS NOT NULL THEN excluded.gemini_5h_observed_at
+          WHEN member_quota_snapshots.gemini_5h_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.gemini_5h_observed_at, member_quota_snapshots.observed_at)
+          ELSE NULL END,
         gemini_weekly_pct = COALESCE(excluded.gemini_weekly_pct, member_quota_snapshots.gemini_weekly_pct),
         gemini_weekly_reset_at = CASE WHEN excluded.gemini_weekly_pct IS NOT NULL THEN excluded.gemini_weekly_reset_at ELSE member_quota_snapshots.gemini_weekly_reset_at END,
+        gemini_weekly_observed_at = CASE WHEN excluded.gemini_weekly_pct IS NOT NULL THEN excluded.gemini_weekly_observed_at
+          WHEN member_quota_snapshots.gemini_weekly_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.gemini_weekly_observed_at, member_quota_snapshots.observed_at)
+          ELSE NULL END,
         third_party_5h_pct = COALESCE(excluded.third_party_5h_pct, member_quota_snapshots.third_party_5h_pct),
         third_party_5h_reset_at = CASE WHEN excluded.third_party_5h_pct IS NOT NULL THEN excluded.third_party_5h_reset_at ELSE member_quota_snapshots.third_party_5h_reset_at END,
+        third_party_5h_observed_at = CASE WHEN excluded.third_party_5h_pct IS NOT NULL THEN excluded.third_party_5h_observed_at
+          WHEN member_quota_snapshots.third_party_5h_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.third_party_5h_observed_at, member_quota_snapshots.observed_at)
+          ELSE NULL END,
         third_party_weekly_pct = COALESCE(excluded.third_party_weekly_pct, member_quota_snapshots.third_party_weekly_pct),
         third_party_weekly_reset_at = CASE WHEN excluded.third_party_weekly_pct IS NOT NULL THEN excluded.third_party_weekly_reset_at ELSE member_quota_snapshots.third_party_weekly_reset_at END,
+        third_party_weekly_observed_at = CASE WHEN excluded.third_party_weekly_pct IS NOT NULL THEN excluded.third_party_weekly_observed_at
+          WHEN member_quota_snapshots.third_party_weekly_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.third_party_weekly_observed_at, member_quota_snapshots.observed_at)
+          ELSE NULL END,
         observed_at = excluded.observed_at,
         updated_at = excluded.updated_at`,
     )
@@ -383,12 +434,16 @@ export async function upsertMemberQuotaAndCycles(
       parsed.source,
       parsed.gemini5hPct,
       parsed.gemini5hResetAt,
+      observedIfReported(parsed.gemini5hPct),
       parsed.geminiWeeklyPct,
       parsed.geminiWeeklyResetAt,
+      observedIfReported(parsed.geminiWeeklyPct),
       parsed.thirdParty5hPct,
       parsed.thirdParty5hResetAt,
+      observedIfReported(parsed.thirdParty5hPct),
       parsed.thirdPartyWeeklyPct,
       parsed.thirdPartyWeeklyResetAt,
+      observedIfReported(parsed.thirdPartyWeeklyPct),
       parsed.observedAt,
       now,
     )
@@ -418,7 +473,7 @@ export async function upsertMemberQuotaAndCycles(
           memberId: s.member_id,
           pct: Number(pct),
           resetAt: s[spec.resetCol] ? Number(s[spec.resetCol]) : null,
-          observedAt: Number(s.observed_at) || now,
+          observedAt: snapshotPoolObservedAt(s, spec, now),
         });
       }
     }
@@ -437,12 +492,19 @@ export async function upsertMemberQuotaAndCycles(
     let previousPct: number | null = null;
     let startedAt = consensus.observedAt;
     let resetAt = consensus.resetAt;
+    let observedAt = consensus.observedAt;
 
     if (sameCycle && prev) {
       startPct = Math.max(prev.start_pct, consensus.remainingPct, 100);
       startedAt = prev.started_at;
       resetAt = consensus.resetAt ?? prev.reset_at;
-      remainingPct = Math.min(prev.remaining_pct, consensus.remainingPct);
+      // Monotonic min within the cycle, stored together with the time that minimum was read
+      const lower = pickLowerReading(
+        { pct: prev.remaining_pct, observedAt: Number(prev.observed_at) || 0 },
+        { pct: consensus.remainingPct, observedAt: consensus.observedAt },
+      );
+      remainingPct = lower.pct;
+      observedAt = lower.observedAt || consensus.observedAt;
       previousPct =
         remainingPct < prev.remaining_pct ? prev.remaining_pct : prev.previous_pct;
     }
@@ -468,7 +530,7 @@ export async function upsertMemberQuotaAndCycles(
           remainingPct,
           previousPct,
           startedAt,
-          consensus.observedAt,
+          observedAt,
         ),
     );
   }
@@ -570,6 +632,8 @@ export function resolveMemberAllocations(members: readonly MemberRow[]): Map<str
  */
 export function buildSharedQuotaOverview(params: {
   members: readonly MemberRow[];
+  /** Members removed from the board (active = 0). */
+  removedMembers?: readonly MemberRow[];
   snapshots: readonly MemberQuotaSnapshotRow[];
   cycles: readonly QuotaPoolCycleRow[];
   buckets: readonly UsageBucketRow[];
@@ -578,6 +642,11 @@ export function buildSharedQuotaOverview(params: {
 }): SharedQuotaOverview {
   const { members, snapshots, cycles, buckets, dynamicRates, now } = params;
   const activeMemberIds = new Set(members.map((m) => m.id));
+  // Removed members can no longer sync, but what they already used this cycle is part of the official
+  // drop: keep it in the pool totals (shown as removed) instead of re-assigning it to everyone else.
+  // They are never part of coverage, member counts, or allocations.
+  const removedMembers = (params.removedMembers ?? []).filter((m) => !activeMemberIds.has(m.id));
+  const countedMemberIds = new Set([...activeMemberIds, ...removedMembers.map((m) => m.id)]);
   const memberNameById = new Map(members.map((m) => [m.id, m.name]));
   const validSnapshots = snapshots
     .filter((s) => activeMemberIds.has(s.member_id))
@@ -638,7 +707,7 @@ export function buildSharedQuotaOverview(params: {
           memberId: s.member_id,
           pct: Number(pct),
           resetAt: s[spec.resetCol] ? Number(s[spec.resetCol]) : null,
-          observedAt: Number(s.observed_at) || now,
+          observedAt: snapshotPoolObservedAt(s, spec, now),
         });
       }
     }
@@ -659,11 +728,15 @@ export function buildSharedQuotaOverview(params: {
         remainingPct = 100;
         resetAt = null;
       } else if (remainingPct !== null && sameResetWindow(storedCycle.reset_at, resetAt)) {
-        remainingPct = Math.min(remainingPct, storedCycle.remaining_pct);
+        const lower = pickLowerReading(
+          { pct: remainingPct, observedAt: observedAt ?? 0 },
+          { pct: storedCycle.remaining_pct, observedAt: Number(storedCycle.observed_at) || 0 },
+        );
+        remainingPct = lower.pct;
+        observedAt = lower.observedAt || observedAt;
         resetAt = resetAt ?? storedCycle.reset_at;
         previousPct = storedCycle.previous_pct;
         startPct = storedCycle.start_pct || 100;
-        observedAt = Math.max(observedAt ?? 0, storedCycle.observed_at);
       } else if (remainingPct === null) {
         remainingPct = cycleExpired ? 100 : storedCycle.remaining_pct;
         resetAt = cycleExpired ? null : storedCycle.reset_at;
@@ -682,18 +755,23 @@ export function buildSharedQuotaOverview(params: {
     const dropPct =
       remainingPct !== null ? round1(Math.max(0, startPct - remainingPct)) : null;
 
-    // Official reset window start: [resetAt - windowMs, now]
+    // Official reset window start: [resetAt - windowMs, observedAt]
     const cycleAnchor = resetAt && resetAt > now ? resetAt : observedAt ?? now;
     const cycleStartHourMs = Math.floor((cycleAnchor - windowMs) / HOUR_MS) * HOUR_MS;
+    // remainingPct only reflects usage up to the moment it was read; anything later belongs to the
+    // next reading. Buckets are hourly, so the hour containing observedAt is kept (≤1h of slack) —
+    // dropping it would lose all usage of a cycle that started within that hour.
+    const usageEndHourMs =
+      observedAt !== null ? Math.floor(observedAt / HOUR_MS) * HOUR_MS : now + HOUR_MS;
 
-    // Aggregate same-family usage per member within [cycleStartHourMs, now]
+    // Aggregate same-family usage per member within [cycleStartHourMs, usageEndHourMs]
     const perMember = new Map<string, { tokens: number; usd: number }>();
     let totalFamilyUsd = 0;
     let totalFamilyTokens = 0;
 
     for (const b of buckets) {
-      if (!activeMemberIds.has(b.member_id)) continue;
-      if (b.bucket_hour_ms < cycleStartHourMs || b.bucket_hour_ms > now + HOUR_MS) continue;
+      if (!countedMemberIds.has(b.member_id)) continue;
+      if (b.bucket_hour_ms < cycleStartHourMs || b.bucket_hour_ms > usageEndHourMs) continue;
       if (classifyModelFamily(b.model) !== spec.family) continue;
 
       const inp = Number(b.input_tokens) || 0;
@@ -754,8 +832,7 @@ export function buildSharedQuotaOverview(params: {
     }
 
     const effectiveDrop = consumedPct ?? dropPct ?? 0;
-    const memberShares: SharedPoolMemberShare[] = [];
-    for (const m of members) {
+    const shareOf = (m: MemberRow, removed: boolean): SharedPoolMemberShare => {
       const u = perMember.get(m.id) ?? { tokens: 0, usd: 0 };
       const ratio =
         totalFamilyUsd > 0
@@ -763,19 +840,21 @@ export function buildSharedQuotaOverview(params: {
           : totalFamilyTokens > 0
             ? u.tokens / totalFamilyTokens
             : 0;
-      const usageSharePct = round1(ratio * 100);
-      const attributedDropPct =
-        effectiveDrop > 0 ? round1(effectiveDrop * ratio) : 0;
-
-      memberShares.push({
+      return {
         memberId: m.id,
         memberName: m.name,
         color: m.color,
         tokens: u.tokens,
         estUsd: round4(u.usd),
-        usageSharePct,
-        attributedDropPct,
-      });
+        usageSharePct: round1(ratio * 100),
+        attributedDropPct: effectiveDrop > 0 ? round1(effectiveDrop * ratio) : 0,
+        ...(removed ? { removed: true } : {}),
+      };
+    };
+    const memberShares: SharedPoolMemberShare[] = members.map((m) => shareOf(m, false));
+    for (const m of removedMembers) {
+      const u = perMember.get(m.id);
+      if (u && (u.tokens > 0 || u.usd > 0)) memberShares.push(shareOf(m, true));
     }
     memberShares.sort((a, b) => b.estUsd - a.estUsd || b.tokens - a.tokens);
 
