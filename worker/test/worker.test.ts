@@ -1085,7 +1085,15 @@ interface PoolView {
 }
 
 interface BoardView {
-  members: Array<{ name: string; personalQuotaUsedPct: number }>;
+  members: Array<{
+    name: string;
+    personalQuotaUsedPct: number;
+    allocatedPct: number;
+    isCustomQuota: boolean;
+    customQuotaPct: number | null;
+    weeklyPoolDropSharePct: number;
+    weeklyPoolSource: string | null;
+  }>;
   sharedQuota: { pools: PoolView[] };
 }
 
@@ -1276,5 +1284,111 @@ describe("shared-pool drop attribution", () => {
     expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
     // Allocations cover current members only: 50% each, Alice used 5 of her 50
     expect(board.members.find((m) => m.name === "Alice")!.personalQuotaUsedPct).toBe(10);
+  });
+});
+
+async function adminCall(env: Env, method: string, path: string, body?: unknown): Promise<Response> {
+  return app.request(
+    `https://board.example.com${path}`,
+    {
+      method,
+      headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN_KEY },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    },
+    env,
+  );
+}
+
+async function errorOf(res: Response): Promise<string> {
+  return ((await res.json()) as { error: string }).error;
+}
+
+describe("member quota allocation", () => {
+  it("rejects pins that leave auto-split members less than 1% each, on add and on edit", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com"); // auto
+    // Out-of-range pins are rejected on add, same as on edit (no silent clamping)
+    expect((await adminCall(env, "POST", "/api/admin/members", { name: "Bob", quotaPct: 120 })).status).toBe(400);
+    expect((await adminCall(env, "POST", "/api/admin/members", { name: "Bob", quotaPct: 0.5 })).status).toBe(400);
+    expect((await adminCall(env, "POST", "/api/admin/members", { name: "Bob", quotaPct: 60 })).status).toBe(200);
+
+    // 60 + 40 pinned would leave auto-split Alice 0%
+    const tooMuch = await adminCall(env, "POST", "/api/admin/members", { name: "Carol", quotaPct: 40 });
+    expect(tooMuch.status).toBe(400);
+    expect(await errorOf(tooMuch)).toContain("最多 99%");
+    const carolRes = await adminCall(env, "POST", "/api/admin/members", { name: "Carol", quotaPct: 39 });
+    expect(carolRes.status).toBe(200);
+    const carolId = ((await carolRes.json()) as { member: { id: string } }).member.id;
+
+    let board = await boardFor(env, alice);
+    const alloc = (name: string) => board.members.find((m) => m.name === name)!;
+    expect(alloc("Alice")).toMatchObject({ allocatedPct: 1, isCustomQuota: false, customQuotaPct: null });
+    expect(alloc("Carol")).toMatchObject({ allocatedPct: 39, isCustomQuota: true, customQuotaPct: 39 });
+
+    // Raising a pin into Alice's last 1% is rejected; pinning Alice herself to that 1% is fine
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${carolId}`, { quotaPct: 40 })).status).toBe(400);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${alice.id}`, { quotaPct: 1 })).status).toBe(200);
+
+    // Pins now fill 100%: a new auto-split member would get nothing
+    const dave = await adminCall(env, "POST", "/api/admin/members", { name: "Dave" });
+    expect(dave.status).toBe(400);
+    expect(await errorOf(dave)).toContain("1 名自动均分成员");
+    // Switching a pin back to auto always fits
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${carolId}`, { quotaPct: null })).status).toBe(200);
+    board = await boardFor(env, alice);
+    expect(alloc("Carol")).toMatchObject({ allocatedPct: 39, isCustomQuota: false });
+  });
+
+  it("shows the saved pin of an over-allocated board and lets the admin shrink it step by step", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    // Saved before totals were validated: 60 + 60
+    await env.DB.prepare("UPDATE members SET quota_pct = 60").run();
+
+    let board = await boardFor(env, alice);
+    const alloc = (name: string) => board.members.find((m) => m.name === name)!;
+    expect(alloc("Alice")).toMatchObject({ allocatedPct: 50, isCustomQuota: true, customQuotaPct: 60 });
+
+    // Growing the overflow is rejected; edits that shrink it or leave the pin alone go through
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${alice.id}`, { quotaPct: 70 })).status).toBe(400);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${alice.id}`, { quotaPct: 55 })).status).toBe(200);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${bob.id}`, { name: "Bobby", quotaPct: 60 })).status).toBe(200);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${bob.id}`, { quotaPct: 45 })).status).toBe(200);
+
+    board = await boardFor(env, alice);
+    expect(alloc("Alice")).toMatchObject({ allocatedPct: 55, customQuotaPct: 55 });
+    expect(alloc("Bobby")).toMatchObject({ allocatedPct: 45, customQuotaPct: 45 });
+  });
+});
+
+describe("personal weekly pool source", () => {
+  it("names the weekly pool each member's estimate comes from", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const usedHour = Math.floor(now / HOUR) * HOUR - 2 * HOUR;
+    const opusBucket = { ...carbonBucket(usedHour, 1), model: "claude-opus-5-5" };
+
+    await syncAs(env, bob, { buckets: [opusBucket] });
+    await syncAs(env, alice, {
+      subscriptionQuota: {
+        source: "agy-usage-cli",
+        observedAt: now,
+        buckets: {
+          "gemini-weekly": { remainingFraction: 0.9, resetTime: new Date(now + 3 * DAY).toISOString() },
+          "3p-weekly": { remainingFraction: 0.7, resetTime: new Date(now + 5 * DAY).toISOString() },
+        },
+      },
+      buckets: [carbonBucket(usedHour, 1)],
+    });
+
+    const board = await boardFor(env, alice);
+    const m = (name: string) => board.members.find((x) => x.name === name)!;
+    expect(m("Alice")).toMatchObject({ weeklyPoolSource: "gemini-weekly", weeklyPoolDropSharePct: 10 });
+    expect(m("Bob")).toMatchObject({ weeklyPoolSource: "3p-weekly", weeklyPoolDropSharePct: 30 });
+    expect(m("Carol")).toMatchObject({ weeklyPoolSource: null, weeklyPoolDropSharePct: 0 });
   });
 });

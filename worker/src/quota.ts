@@ -573,8 +573,49 @@ function pickConsensusPlanTier(snapshots: readonly MemberQuotaSnapshotRow[]): st
   return best;
 }
 
+/** Smallest share an auto-split member may get: manual pins must leave at least this much for each of them. */
+export const MIN_AUTO_ALLOCATION_PCT = 1;
+
+export interface AllocationOverflow {
+  /** How many points the manual pins exceed `maxPinnedPct` by (0 = valid plan). */
+  excessPct: number;
+  pinnedSumPct: number;
+  autoCount: number;
+  maxPinnedPct: number;
+}
+
+/**
+ * Checks a set of member quota settings (`null` = auto split): pins may total at most 100%,
+ * minus MIN_AUTO_ALLOCATION_PCT for every auto-split member.
+ */
+export function measureAllocationOverflow(quotaPcts: ReadonlyArray<number | null>): AllocationOverflow {
+  let pinnedSum = 0;
+  let autoCount = 0;
+  for (const raw of quotaPcts) {
+    const n = raw === null || raw === undefined ? NaN : Number(raw);
+    if (Number.isFinite(n) && n > 0) pinnedSum += Math.min(100, Math.max(0.5, n));
+    else autoCount += 1;
+  }
+  const pinnedSumPct = round1(pinnedSum);
+  const maxPinnedPct = 100 - autoCount * MIN_AUTO_ALLOCATION_PCT;
+  return {
+    excessPct: Math.max(0, round1(pinnedSumPct - maxPinnedPct)),
+    pinnedSumPct,
+    autoCount,
+    maxPinnedPct,
+  };
+}
+
+export function describeAllocationOverflow(o: AllocationOverflow): string {
+  return o.autoCount > 0
+    ? `手动指定的份额合计 ${o.pinnedSumPct}%，还要给 ${o.autoCount} 名自动均分成员各留至少 ${MIN_AUTO_ALLOCATION_PCT}%，指定合计最多 ${o.maxPinnedPct}%。请先调低已指定的份额`
+    : `手动指定的份额合计 ${o.pinnedSumPct}%，不能超过 100%`;
+}
+
 /**
  * Resolves each active member's percentage quota allocation (manual pins + automatic equal split of remainder).
+ * Pins that leave less than MIN_AUTO_ALLOCATION_PCT per auto member (only possible in data saved before the
+ * admin API validated totals) are scaled down proportionally together with the auto members' nominal share.
  */
 export function resolveMemberAllocations(members: readonly MemberRow[]): Map<string, { quotaPct: number; isCustom: boolean }> {
   const result = new Map<string, { quotaPct: number; isCustom: boolean }>();
@@ -601,9 +642,9 @@ export function resolveMemberAllocations(members: readonly MemberRow[]): Map<str
     return result;
   }
 
-  if (pinnedSum <= 100) {
+  if (round1(pinnedSum) <= 100 - auto.length * MIN_AUTO_ALLOCATION_PCT) {
     const rem = Math.max(0, 100 - pinnedSum);
-    const autoShare = auto.length > 0 ? round1(Math.max(0.1, rem / auto.length)) : 0;
+    const autoShare = auto.length > 0 ? round1(rem / auto.length) : 0;
     for (const e of entries) {
       result.set(e.id, {
         quotaPct: e.isCustom ? round1(e.pinned!) : autoShare,

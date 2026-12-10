@@ -108,7 +108,11 @@ export interface BoardMemberSummary {
   sharePct: number;
   allocatedPct: number;
   isCustomQuota: boolean;
+  /** The admin's pinned value as saved; differs from allocatedPct when over-allocated pins were scaled down. */
+  customQuotaPct: number | null;
   weeklyPoolDropSharePct: number;
+  /** Which weekly pool weeklyPoolDropSharePct comes from (the larger share); null when both are 0. */
+  weeklyPoolSource: "gemini-weekly" | "3p-weekly" | null;
   personalQuotaUsedPct: number;
   topModel: { label: string; sharePct: number } | null;
   devices: MemberDeviceSummary[];
@@ -495,6 +499,8 @@ export async function buildBoardPayload(params: {
     const gwAttr = gwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
     const tpwAttr = tpwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
     const weeklyPoolDropSharePct = round1(Math.max(gwAttr, tpwAttr));
+    const weeklyPoolSource: BoardMemberSummary["weeklyPoolSource"] =
+      gwAttr <= 0 && tpwAttr <= 0 ? null : tpwAttr > gwAttr ? "3p-weekly" : "gemini-weekly";
     // How much of their personal allocated share of the weekly pool has been consumed:
     // e.g. if member used 5% of total weekly pool and their allocated limit is 25%, personalQuotaUsedPct = 20.0%
     const personalQuotaUsedPct = sharedQuota.configured
@@ -539,7 +545,9 @@ export async function buildBoardPayload(params: {
       sharePct: round1(ratio * 100),
       allocatedPct: alloc.quotaPct,
       isCustomQuota: alloc.isCustom,
+      customQuotaPct: alloc.isCustom ? Number(m.quota_pct) : null,
       weeklyPoolDropSharePct,
+      weeklyPoolSource,
       personalQuotaUsedPct,
       topModel,
       devices: devicesByMember.get(m.id) ?? [],

@@ -124,7 +124,11 @@ export interface BoardMemberSummary {
   sharePct: number;
   allocatedPct: number;
   isCustomQuota: boolean;
+  /** The admin's pinned value as saved; differs from allocatedPct when over-allocated pins were scaled down. */
+  customQuotaPct: number | null;
   weeklyPoolDropSharePct: number;
+  /** Which weekly pool weeklyPoolDropSharePct comes from; null when both are 0. */
+  weeklyPoolSource: "gemini-weekly" | "3p-weekly" | null;
   personalQuotaUsedPct: number;
   topModel: { label: string; sharePct: number } | null;
   devices: MemberDeviceSummary[];
