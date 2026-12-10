@@ -770,7 +770,8 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
       trackingStartAt: number | null;
       purgedBuckets: number;
     };
-    expect(settingsJson.trackingStartAt).toBe(cutoffMs);
+    // Takes effect from the next full hour, the first bucket the cutoff accepts
+    expect(settingsJson.trackingStartAt).toBe(validHour);
     expect(settingsJson.purgedBuckets).toBe(1);
 
     // 3. Subsequent full sync with pre-cutoff buckets ignores preCutoffHour and accepts curHour
@@ -824,7 +825,7 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
       summary: { totalTokens: number };
       trends: { hourly: Array<{ bucketMs: number; label: string }> };
     };
-    expect(boardJson.trackingStartAt).toBe(cutoffMs);
+    expect(boardJson.trackingStartAt).toBe(validHour);
     expect(boardJson.summary.totalTokens).toBe(126_000);
     const lastPt = boardJson.trends.hourly[boardJson.trends.hourly.length - 1]!;
     const expectedPstHour = `${String(new Date(lastPt.bucketMs - 8 * hourMs).getUTCHours()).padStart(2, "0")}:00`;
@@ -1398,6 +1399,39 @@ describe("personal weekly pool source", () => {
 });
 
 describe("cycles that began before trackingStartAt", () => {
+  it("rounds a mid-hour tracking start up to the hour its first accepted bucket starts", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const now = Date.now();
+    const thisHour = Math.floor(now / HOUR) * HOUR;
+    const startHour = thisHour - 24 * HOUR;
+    const res = await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: startHour + 30 * 60_000 });
+    expect(((await res.json()) as { trackingStartAt: number }).trackingStartAt).toBe(startHour + HOUR);
+
+    // The cycle began at :40, after the raw start but inside the hour whose bucket is rejected
+    const weeklyReset = new Date(startHour + 40 * 60_000 + 7 * DAY).toISOString();
+    const weekly = (observedAt: number, remainingFraction: number) => ({
+      source: "agy-usage-cli",
+      observedAt,
+      buckets: { "gemini-weekly": { remainingFraction, resetTime: weeklyReset } },
+    });
+    const firstReadAt = thisHour - 20 * HOUR;
+    await syncAs(env, alice, {
+      subscriptionQuota: weekly(firstReadAt, 0.8),
+      buckets: [carbonBucket(startHour, 2)], // rejected: its hour starts before the effective start
+    });
+    await syncAs(env, bob, {
+      subscriptionQuota: weekly(now, 0.7),
+      buckets: [carbonBucket(thisHour - 2 * HOUR, 1)],
+    });
+
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    // Only the drop since the first reading after the (rounded) start is Bob's
+    expect(gw).toMatchObject({ consumedPct: 30, dropPct: 10, partialCycle: true, baselineObservedAt: firstReadAt });
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(10);
+  });
+
   it("attributes only the drop since the first reading after trackingStartAt, against usage from that reading on", async () => {
     const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
     const alice = await addMember(env, "Alice", "alice@gmail.com");
@@ -1430,13 +1464,13 @@ describe("cycles that began before trackingStartAt", () => {
     });
 
     // Bob then used $1; the weekly pool fell 60% -> 50%. The 5h window began after tracking start: full cycle.
-    const bobReadAt = now - 60_000;
+    const bobReadAt = thisHour - 30 * 60_000;
     await syncAs(env, bob, {
       subscriptionQuota: {
         ...weekly(bobReadAt, 0.5),
         buckets: {
           "gemini-weekly": { remainingFraction: 0.5, resetTime: weeklyReset },
-          "gemini-5h": { remainingFraction: 0.8, resetTime: new Date(now + 4 * HOUR).toISOString() },
+          "gemini-5h": { remainingFraction: 0.8, resetTime: new Date(bobReadAt + 4 * HOUR).toISOString() },
         },
       },
       buckets: [carbonBucket(Math.floor(bobReadAt / HOUR) * HOUR, 1)],
@@ -1461,9 +1495,9 @@ describe("cycles that began before trackingStartAt", () => {
     expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: bobReadAt, reconciliationStatus: "idle" });
     expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
 
-    // Start moved past every reading: nothing is attributed until the next one, which becomes the baseline
-    const latestStart = Date.now();
-    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: latestStart })).status).toBe(200);
+    // Start moved past every reading (to this hour; starts take effect on full hours): nothing is
+    // attributed until the next reading, which becomes the baseline
+    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: thisHour })).status).toBe(200);
     gw = poolOf(await boardFor(env, alice), "gemini-weekly");
     expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: null });
     const nextReadAt = Date.now();

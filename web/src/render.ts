@@ -96,6 +96,11 @@ function formatResetClockHint(resetAt: number | null, includeDate: boolean): str
   return `${mo}/${da} ${hh}:${mm}`;
 }
 
+/** "Gemini 周" / "Claude 5h" style pool name for inline notes. */
+function poolShortLabel(p: SharedPoolStatus, zh: boolean): string {
+  return `${p.family === "gemini" ? "Gemini" : "Claude"} ${p.window === "5h" ? "5h" : zh ? "周" : "Wk"}`;
+}
+
 /** A pin saved over the allowed total is shown scaled down; the admin should still see the value they set. */
 function isScaledPin(m: BoardMemberSummary): boolean {
   return m.isCustomQuota && m.customQuotaPct !== null && Math.abs(m.customQuotaPct - m.allocatedPct) >= 0.05;
@@ -683,8 +688,8 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
           <div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.45">
             ${
               zh
-                ? "起始整点早于该时间的历史会话桶将自动拒收与隐藏，防止新设备或旧家庭组 31 天历史记录混入。留空则不限制。"
-                : "Hourly buckets starting before this time are rejected and hidden, preventing pre-group 31d history from polluting stats. Leave empty for no cutoff."
+                ? "起始整点早于该时间的历史会话桶将自动拒收与隐藏，防止新设备或旧家庭组 31 天历史记录混入。用量按整点分桶，非整点时间从下一个整点开始统计。留空则不限制。"
+                : "Hourly buckets starting before this time are rejected and hidden, preventing pre-group 31d history from polluting stats. Usage is bucketed by hour, so a mid-hour time takes effect from the next full hour. Leave empty for no cutoff."
             }
           </div>
         </div>
@@ -1031,18 +1036,24 @@ export function renderApp(state: UiState): string {
     const evalUiPools = [gw, tpw].some((p) => p?.remainingPct !== null && p?.remainingPct !== undefined)
       ? [gw, tpw]
       : [g5, tp5];
-    const partialPool = evalUiPools.find((p) => p?.partialCycle && (p.consumedPct ?? 0) > 0.1);
-    if (partialPool) {
-      const usedBefore = (partialPool.consumedPct ?? 0).toFixed(1);
+    const partialPools = evalUiPools.filter(
+      (p): p is SharedPoolStatus => Boolean(p?.partialCycle && (p.consumedPct ?? 0) > 0.1),
+    );
+    if (partialPools.length > 0) {
+      // Name every such pool: each has its own used share, and some may still await a first reading.
+      // What is left out is everything used before the first reading after the start, not only before the start.
+      const used = partialPools.map((p) => `${poolShortLabel(p, zh)} ${(p.consumedPct ?? 0).toFixed(1)}%`);
+      const awaiting = partialPools.filter((p) => p.baselineObservedAt === null).map((p) => poolShortLabel(p, zh));
       statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 起算后未消耗" : "✓ No drop since tracking start"}</span>`;
-      reconciliationSub =
-        partialPool.baselineObservedAt === null
-          ? zh
-            ? "本周期始于统计起算之前，等起算后的首次额度读数到了，之后的掉点才参与分摊"
-            : "Cycle began before tracking start; drops count from the first quota reading after it"
-          : zh
-            ? `本周期始于统计起算之前，起算前已用的 ${usedBefore}% 不参与分摊`
-            : `Cycle began before tracking start; the ${usedBefore}% used before is not attributed`;
+      reconciliationSub = zh
+        ? `本周期始于统计起算之前，起算后首次读数前已用的 ${used.join("、")} 不参与分摊${
+            awaiting.length > 0 ? `；${awaiting.join("、")} 还在等这次读数` : ""
+          }`
+        : `Cycle began before tracking start; ${used.join(", ")} used before the first reading after it ${
+            used.length > 1 ? "are" : "is"
+          } not attributed${
+            awaiting.length > 0 ? `; ${awaiting.join(", ")} ${awaiting.length > 1 ? "are" : "is"} still awaiting that reading` : ""
+          }`;
     } else {
       statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 满额未消耗 (100%)" : "✓ Full (100%)"}</span>`;
       reconciliationSub = zh
@@ -1085,7 +1096,7 @@ export function renderApp(state: UiState): string {
   for (const p of board.sharedQuota.pools) {
     for (const sh of p.memberShares) {
       if (!sh.removed || sh.attributedDropPct <= 0) continue;
-      const poolLabel = `${p.family === "gemini" ? "Gemini" : "Claude"} ${p.window === "5h" ? "5h" : zh ? "周" : "Wk"}`;
+      const poolLabel = poolShortLabel(p, zh);
       const entry = removedShares.get(sh.memberId) ?? { name: sh.memberName, parts: [] };
       entry.parts.push(`${poolLabel} ${sh.attributedDropPct.toFixed(1)}%`);
       removedShares.set(sh.memberId, entry);

@@ -235,13 +235,20 @@ export async function getBoardTitle(db: D1Database, env: Env): Promise<string> {
   return row?.value?.trim() || env.BOARD_TITLE?.trim() || "Antigravity 家庭组共享看板";
 }
 
+/**
+ * The effective tracking start: the stored time rounded up to a full hour. Usage arrives in hourly
+ * buckets and a bucket is only accepted when its hour starts at/after the cutoff, so a start such as
+ * 10:30 really begins at 11:00. Cycle and baseline checks must use that same hour, or a cycle starting
+ * at 10:40 would count its drop while its 10:00 bucket is rejected.
+ */
 export async function getTrackingStartAt(db: D1Database): Promise<number | null> {
   const row = await db
     .prepare("SELECT value FROM settings WHERE key = 'trackingStartAt'")
     .first<{ value: string }>();
   if (!row?.value) return null;
   const parsed = Number(row.value);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+  const hourMs = 3_600_000;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed / hourMs) * hourMs : null;
 }
 
 export async function deleteSetting(db: D1Database, key: string): Promise<void> {
