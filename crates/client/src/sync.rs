@@ -179,6 +179,7 @@ pub fn build_sync_bundle(
         lookback_days,
         subscription_quota,
         buckets: changed.clone(),
+        more_batches: false,
     };
 
     BuiltSyncBundle {
@@ -276,6 +277,7 @@ pub fn execute_sync(
                 None
             },
             buckets: batch,
+            more_batches: !is_last,
         };
 
         let body_str = serde_json::to_string(&batch_req).map_err(|e| e.to_string())?;

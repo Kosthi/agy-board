@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/crypto.js";
 import { ensureSchema, type Env } from "../src/db.js";
 import { app } from "../src/index.js";
@@ -1099,7 +1099,14 @@ interface BoardView {
     weeklyPoolDropSharePct: number;
     weeklyPoolSource: string | null;
   }>;
-  sharedQuota: { pools: PoolView[] };
+  sharedQuota: {
+    pools: PoolView[];
+    reconciliationStatus: string;
+    coveredMembers: number;
+    memberCount: number;
+    missingMembers: string[];
+    missingDetails: Array<{ memberId: string; memberName: string; devices: Array<{ tag: string; platform: string }> }>;
+  };
 }
 
 async function addMember(env: Env, name: string, email: string): Promise<TestMember> {
@@ -1143,7 +1150,14 @@ function weeklyQuota(observedAt: number, remainingFraction: number, resetAt: num
 async function syncAs(
   env: Env,
   m: TestMember,
-  payload: { subscriptionQuota?: unknown; buckets?: unknown[] },
+  payload: {
+    subscriptionQuota?: unknown;
+    buckets?: unknown[];
+    deviceId?: string;
+    platform?: string;
+    moreBatches?: boolean;
+    emailHash?: string;
+  },
 ): Promise<void> {
   const res = await app.request(
     "https://board.example.com/api/sync",
@@ -1153,12 +1167,13 @@ async function syncAs(
       body: JSON.stringify({
         schemaVersion: 1,
         syncMode: "delta",
-        deviceId: `dev-${m.id}`,
-        client: { kind: "cli", version: "0.1.3" },
-        account: { emailHash: m.hash, source: "desktop-app-storage", status: "verified" },
+        deviceId: payload.deviceId ?? `dev-${m.id}`,
+        client: { kind: "cli", version: "0.1.3", ...(payload.platform ? { platform: payload.platform } : {}) },
+        account: { emailHash: payload.emailHash ?? m.hash, source: "desktop-app-storage", status: "verified" },
         syncedAt: Date.now(),
         lookbackDays: 31,
         ...(payload.subscriptionQuota ? { subscriptionQuota: payload.subscriptionQuota } : {}),
+        ...(payload.moreBatches ? { moreBatches: true } : {}),
         buckets: payload.buckets ?? [],
       }),
     },
@@ -1504,5 +1519,132 @@ describe("cycles that began before trackingStartAt", () => {
     await syncAs(env, alice, { subscriptionQuota: weekly(nextReadAt, 0.45) });
     gw = poolOf(await boardFor(env, alice), "gemini-weekly");
     expect(gw).toMatchObject({ consumedPct: 55, dropPct: 0, partialCycle: true, baselineObservedAt: nextReadAt });
+  });
+});
+
+describe("per-device sync coverage", () => {
+  const MIN = 60_000;
+  const otherAccount = "f".repeat(64);
+
+  it("waits for each device a member used recently, counting one only after its last batch with the right account", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0 - 8 * DAY);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      // A laptop Alice stopped using 8 days ago
+      await syncAs(env, alice, { deviceId: "alice-old-e5f6", platform: "Linux" });
+
+      // Her Mac and Windows machines both last synced before Bob's reading
+      vi.setSystemTime(t0);
+      await syncAs(env, alice, { deviceId: "alice-mac-a1b2", platform: "macOS" });
+      vi.setSystemTime(t0 + MIN);
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows" });
+      vi.setSystemTime(t0 + 10 * MIN);
+      await syncAs(env, bob, {
+        subscriptionQuota: weeklyQuota(t0 + 10 * MIN, 0.9, t0 + 3 * DAY),
+        buckets: [carbonBucket(t0, 1)],
+      });
+      let sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ reconciliationStatus: "pending_sync", coveredMembers: 1, memberCount: 2 });
+      expect(sq.missingDetails).toEqual([
+        {
+          memberId: alice.id,
+          memberName: "Alice",
+          devices: [
+            { tag: "#c3d4", platform: "Windows" },
+            { tag: "#a1b2", platform: "macOS" },
+          ],
+        },
+      ]);
+
+      // The Mac syncs: only the Windows machine is still awaited
+      vi.setSystemTime(t0 + 11 * MIN);
+      await syncAs(env, alice, { deviceId: "alice-mac-a1b2", platform: "macOS" });
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq.missingDetails).toEqual([
+        { memberId: alice.id, memberName: "Alice", devices: [{ tag: "#c3d4", platform: "Windows" }] },
+      ]);
+
+      // Windows sends the first part of a split sync, then syncs logged into another account: neither counts
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", moreBatches: true });
+      expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", emailHash: otherAccount });
+      expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
+
+      // A complete sync from Windows: everyone is synced, and the retired laptop is not awaited
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows" });
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ reconciliationStatus: "reconciled", coveredMembers: 2, missingMembers: [] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still waits for a member whose devices all went quiet, and for one who never synced", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0 - 8 * DAY);
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      const dave = await addMember(env, "Dave", "dave@gmail.com");
+      await syncAs(env, dave, { deviceId: "dave-old-0001", platform: "Linux" });
+      vi.setSystemTime(t0);
+      const carol = await addMember(env, "Carol", "carol@gmail.com");
+      await syncAs(env, bob, {
+        subscriptionQuota: weeklyQuota(t0, 0.9, t0 + 3 * DAY),
+        buckets: [carbonBucket(t0 - HOUR, 1)],
+      });
+      let sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ reconciliationStatus: "pending_sync", coveredMembers: 1, memberCount: 3 });
+      expect(sq.missingDetails).toEqual([
+        { memberId: dave.id, memberName: "Dave", devices: [] },
+        { memberId: carol.id, memberName: "Carol", devices: [] },
+      ]);
+
+      // Dave syncs from a new machine: his old one now counts as retired
+      vi.setSystemTime(t0 + MIN);
+      await syncAs(env, dave, { deviceId: "dave-new-0002", platform: "macOS" });
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ coveredMembers: 2, missingMembers: ["Carol"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a device row from before per-device tracking falls back to its last sync, which a mismatched sync does not move", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      await syncAs(env, alice, {});
+      // As left by a board from before the column existed
+      await env.DB.prepare("UPDATE member_devices SET last_coverage_at = NULL").run();
+      await syncAs(env, bob, {
+        subscriptionQuota: weeklyQuota(t0, 0.9, t0 + 3 * DAY),
+        buckets: [carbonBucket(t0 - HOUR, 1)],
+      });
+      expect((await boardFor(env, bob)).sharedQuota.reconciliationStatus).toBe("reconciled");
+
+      // Alice's machine then syncs logged into another account: a later reading still waits for her
+      vi.setSystemTime(t0 + 10 * MIN);
+      await syncAs(env, alice, { emailHash: otherAccount });
+      await syncAs(env, bob, {
+        subscriptionQuota: weeklyQuota(t0 + 10 * MIN, 0.85, t0 + 3 * DAY),
+        buckets: [carbonBucket(t0, 1)],
+      });
+      expect((await boardFor(env, bob)).sharedQuota).toMatchObject({
+        reconciliationStatus: "pending_sync",
+        missingMembers: ["Alice"],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

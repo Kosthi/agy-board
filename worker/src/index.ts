@@ -523,6 +523,10 @@ app.post("/api/sync", async (c) => {
   }
 
   const pausedByAccountMismatch = accountStatus === "mismatch";
+  // The client splits a large sync into several requests and marks all but the last with
+  // `moreBatches: true`. Only the last one, with the account not mismatched, proves that this
+  // device's usage up to now is all on the board.
+  const coversDevice = !pausedByAccountMismatch && body.moreBatches !== true;
   const rawBuckets = Array.isArray(body.buckets) ? body.buckets : [];
   if (rawBuckets.length > 1000) {
     return c.json({ ok: false, error: "单批次最多允许上报 1000 个小时桶" }, 400);
@@ -538,20 +542,25 @@ app.post("/api/sync", async (c) => {
        WHERE id = ?`,
     ).bind(
       now,
-      pausedByAccountMismatch ? 1 : 0,
+      coversDevice ? 0 : 1,
       now,
       clientVersion,
       accountStatus,
       member.id,
     ),
+    // last_coverage_at stays 0 until the device completes a covering sync. A sync that does not cover
+    // keeps the old value; on a row from before the column existed (NULL) it pins the fallback to the
+    // old last_seen_at, so this and later non-covering syncs never count as coverage.
     c.env.DB.prepare(
-      `INSERT INTO member_devices (member_id, device_id, platform, client_version, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO member_devices (member_id, device_id, platform, client_version, first_seen_at, last_seen_at, last_coverage_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (member_id, device_id) DO UPDATE SET
          platform = COALESCE(excluded.platform, member_devices.platform),
          client_version = COALESCE(excluded.client_version, member_devices.client_version),
-         last_seen_at = excluded.last_seen_at`,
-    ).bind(member.id, deviceId, platform, clientVersion, now, now),
+         last_seen_at = excluded.last_seen_at,
+         last_coverage_at = CASE WHEN excluded.last_coverage_at > 0 THEN excluded.last_coverage_at
+           ELSE COALESCE(member_devices.last_coverage_at, member_devices.last_seen_at) END`,
+    ).bind(member.id, deviceId, platform, clientVersion, now, now, coversDevice ? now : 0),
   ];
 
   let acceptedBuckets = 0;

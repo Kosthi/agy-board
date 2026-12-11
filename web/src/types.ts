@@ -48,6 +48,18 @@ export type PoolReconciliationStatus =
   | "pending_sync"
   | "unattributed";
 
+export interface DeviceLabel {
+  tag: string;
+  platform: string;
+}
+
+export interface MissingSyncMember {
+  memberId: string;
+  memberName: string;
+  /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
+  devices: DeviceLabel[];
+}
+
 export interface SharedPoolStatus {
   pool: "gemini-5h" | "gemini-weekly" | "3p-5h" | "3p-weekly";
   label: string;
@@ -70,6 +82,7 @@ export interface SharedPoolStatus {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   reconciliationStatus: PoolReconciliationStatus;
   usdPerPct: number | null;
   impliedTotalPoolUsd: number | null;
@@ -88,6 +101,7 @@ export interface SharedQuotaOverview {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   pools: SharedPoolStatus[];
 }
 

@@ -1026,11 +1026,22 @@ export function renderApp(state: UiState): string {
       ? "官方周限额已有消耗，但未收到同模型池本地会话（请检查漏装客户端的设备）"
       : "Official pool dropped with 0 reported tokens; check for unsynced devices";
   } else if (sq.reconciliationStatus === "pending_sync") {
-    const missingNames = sq.missingMembers.slice(0, 2).join("、");
+    // Name the devices when only some of a member's machines have synced since the reading
+    const missingNames = sq.missingDetails
+      .slice(0, 2)
+      .map((d) =>
+        d.devices.length > 0
+          ? `${d.memberName}${zh ? "（" : " ("}${d.devices
+              .map((x) => `${x.platform} ${x.tag}`)
+              .join(zh ? "、" : ", ")}${zh ? "）" : ")"}`
+          : d.memberName,
+      )
+      .join(zh ? "、" : ", ");
     statusBadge = `<span class="ntag ntag-warn">${zh ? `⏳ 待核对 (${sq.coveredMembers}/${sq.memberCount} 已对齐)` : `Pending (${sq.coveredMembers}/${sq.memberCount})`}</span>`;
+    const who = missingNames || (zh ? "离线成员" : "members");
     reconciliationSub = zh
-      ? `等待 ${missingNames || "离线成员"} 同步至额度采样点后完成 100% 核对`
-      : `Waiting for ${missingNames || "members"} to sync up to quota timestamp`;
+      ? `等待 ${who}${who.endsWith("）") ? "" : " "}同步至额度采样点后完成 100% 核对`
+      : `Waiting for ${who} to sync up to quota timestamp`;
   } else if (sq.reconciliationStatus === "idle") {
     // In a cycle that began before tracking start, "idle" means no drop since then, not a full pool
     const evalUiPools = [gw, tpw].some((p) => p?.remainingPct !== null && p?.remainingPct !== undefined)

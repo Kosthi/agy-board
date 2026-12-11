@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS member_devices (
   client_version TEXT,
   first_seen_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL,
+  last_coverage_at INTEGER,
   PRIMARY KEY (member_id, device_id)
 );
 

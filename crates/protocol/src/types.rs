@@ -100,6 +100,9 @@ pub struct SyncRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_quota: Option<SubscriptionQuotaReport>,
     pub buckets: Vec<HourlyBucket>,
+    /// More requests of this sync follow; the board counts the device as synced only after the last one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_batches: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

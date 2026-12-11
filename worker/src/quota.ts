@@ -1,4 +1,5 @@
 import type {
+  MemberDeviceRow,
   MemberQuotaSnapshotRow,
   MemberRow,
   QuotaPoolCycleRow,
@@ -143,6 +144,7 @@ export interface SharedPoolStatus {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   reconciliationStatus: PoolReconciliationStatus;
   usdPerPct: number | null;
   impliedTotalPoolUsd: number | null;
@@ -161,8 +163,30 @@ export interface SharedQuotaOverview {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   pools: SharedPoolStatus[];
 }
+
+/** How the board names a device: "#" + the last 4 characters of its id, and its platform. */
+export interface DeviceLabel {
+  tag: string;
+  platform: string;
+}
+
+export interface MissingSyncMember {
+  memberId: string;
+  memberName: string;
+  /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
+  devices: DeviceLabel[];
+}
+
+export function deviceLabel(d: Pick<MemberDeviceRow, "device_id" | "platform">): DeviceLabel {
+  const cleanId = String(d.device_id || "").trim();
+  return { tag: cleanId ? `#${cleanId.slice(-4)}` : "#dev", platform: d.platform || "Desktop" };
+}
+
+/** A device that has not synced for this long is taken as retired and no longer awaited. */
+const DEVICE_RETIRED_AFTER_MS = 7 * 24 * 3_600_000;
 
 export function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -707,6 +731,8 @@ export function buildSharedQuotaOverview(params: {
   snapshots: readonly MemberQuotaSnapshotRow[];
   cycles: readonly QuotaPoolCycleRow[];
   buckets: readonly UsageBucketRow[];
+  /** Every member's devices: a member is synced only once each device they used recently has. */
+  devices: readonly MemberDeviceRow[];
   dynamicRates?: DynamicRatesMap;
   trackingStartAt: number | null;
   now: number;
@@ -719,6 +745,23 @@ export function buildSharedQuotaOverview(params: {
   const removedMembers = (params.removedMembers ?? []).filter((m) => !activeMemberIds.has(m.id));
   const countedMemberIds = new Set([...activeMemberIds, ...removedMembers.map((m) => m.id)]);
   const memberNameById = new Map(members.map((m) => [m.id, m.name]));
+  const everyoneMissing: MissingSyncMember[] = members.map((m) => ({
+    memberId: m.id,
+    memberName: m.name,
+    devices: [],
+  }));
+  // The devices each member's sync check waits for: those seen in the last 7 days (older ones are
+  // taken as retired), or the latest one when all have gone quiet, so a member never counts as synced
+  // just because they stopped syncing. Members without any device row use their own coverage instead.
+  const awaitedDevicesByMember = new Map<string, MemberDeviceRow[]>();
+  for (const m of members) {
+    const own = params.devices
+      .filter((d) => d.member_id === m.id)
+      .sort((a, b) => (Number(b.last_seen_at) || 0) - (Number(a.last_seen_at) || 0));
+    if (own.length === 0) continue;
+    const recent = own.filter((d) => (Number(d.last_seen_at) || 0) >= now - DEVICE_RETIRED_AFTER_MS);
+    awaitedDevicesByMember.set(m.id, recent.length > 0 ? recent : [own[0]!]);
+  }
   const validSnapshots = snapshots
     .filter((s) => activeMemberIds.has(s.member_id))
     .sort((a, b) => (Number(b.observed_at) || 0) - (Number(a.observed_at) || 0));
@@ -738,6 +781,7 @@ export function buildSharedQuotaOverview(params: {
       coveredMembers: 0,
       memberCount: members.length,
       missingMembers: members.map((m) => m.name),
+      missingDetails: everyoneMissing,
       pools: POOL_SPECS.map((spec) => ({
         pool: spec.id,
         label: spec.label,
@@ -756,6 +800,7 @@ export function buildSharedQuotaOverview(params: {
         coveredMembers: 0,
         memberCount: members.length,
         missingMembers: members.map((m) => m.name),
+        missingDetails: everyoneMissing,
         reconciliationStatus: "unconfigured",
         usdPerPct: null,
         impliedTotalPoolUsd: null,
@@ -889,17 +934,30 @@ export function buildSharedQuotaOverview(params: {
       totalFamilyUsd += usd;
     }
 
-    // Coverage check: has every active family member synced up to `observedAt` (within 2m clock skew grace)?
+    // Coverage check: has every active family member synced up to `observedAt` (within 2m clock skew
+    // grace) from each device they used recently?
     const targetSyncMs = (observedAt ?? now) - 120_000;
+    const isCovered = (cov: number) => cov > 0 && cov >= targetSyncMs;
     const missingMembers: string[] = [];
+    const missingDetails: MissingSyncMember[] = [];
     let coveredMembers = 0;
     for (const m of members) {
-      const cov = Number(m.last_coverage_at ?? m.last_seen_at ?? 0) || 0;
-      if (cov > 0 && cov >= targetSyncMs) {
+      const awaited = awaitedDevicesByMember.get(m.id) ?? [];
+      const pending = awaited.filter((d) => !isCovered(Number(d.last_coverage_at ?? d.last_seen_at) || 0));
+      const covered =
+        awaited.length > 0
+          ? pending.length === 0
+          : isCovered(Number(m.last_coverage_at ?? m.last_seen_at ?? 0) || 0);
+      if (covered) {
         coveredMembers += 1;
-      } else {
-        missingMembers.push(m.name);
+        continue;
       }
+      missingMembers.push(m.name);
+      missingDetails.push({
+        memberId: m.id,
+        memberName: m.name,
+        devices: awaited.length > 1 ? pending.map(deviceLabel) : [],
+      });
     }
 
     let reconciliationStatus: PoolReconciliationStatus;
@@ -974,6 +1032,7 @@ export function buildSharedQuotaOverview(params: {
       coveredMembers,
       memberCount: members.length,
       missingMembers,
+      missingDetails,
       reconciliationStatus,
       usdPerPct,
       impliedTotalPoolUsd,
@@ -990,6 +1049,7 @@ export function buildSharedQuotaOverview(params: {
   let overallStatus: PoolReconciliationStatus = "unconfigured";
   let overallCovered = 0;
   let overallMissing: string[] = members.map((m) => m.name);
+  let overallMissingDetails = everyoneMissing;
 
   if (evalPools.length > 0) {
     const worst =
@@ -1000,6 +1060,7 @@ export function buildSharedQuotaOverview(params: {
     overallStatus = worst.reconciliationStatus;
     overallCovered = worst.coveredMembers;
     overallMissing = worst.missingMembers;
+    overallMissingDetails = worst.missingDetails;
   }
 
   return {
@@ -1012,6 +1073,7 @@ export function buildSharedQuotaOverview(params: {
     coveredMembers: overallCovered,
     memberCount: members.length,
     missingMembers: overallMissing,
+    missingDetails: overallMissingDetails,
     pools,
   };
 }

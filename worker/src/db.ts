@@ -22,6 +22,21 @@ export interface MemberRow {
   last_account_status: string | null;
 }
 
+export interface MemberDeviceRow {
+  member_id: string;
+  device_id: string;
+  platform: string | null;
+  client_version: string | null;
+  first_seen_at: number;
+  last_seen_at: number;
+  /**
+   * When the device last finished a sync that proves its usage is all on the board (the last batch,
+   * account not mismatched). 0 = never; NULL only on rows from before the column existed, which fall
+   * back to last_seen_at.
+   */
+  last_coverage_at: number | null;
+}
+
 export interface UsageBucketRow {
   member_id: string;
   device_id: string;
@@ -119,6 +134,7 @@ export const INIT_STATEMENTS: readonly string[] = [
     client_version TEXT,
     first_seen_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
+    last_coverage_at INTEGER,
     PRIMARY KEY (member_id, device_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_member_devices_member
@@ -218,6 +234,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     "ALTER TABLE member_quota_snapshots ADD COLUMN third_party_5h_observed_at INTEGER",
     "ALTER TABLE member_quota_snapshots ADD COLUMN third_party_weekly_observed_at INTEGER",
     "ALTER TABLE quota_pool_cycles ADD COLUMN baseline_observed_at INTEGER",
+    "ALTER TABLE member_devices ADD COLUMN last_coverage_at INTEGER",
   ]) {
     try {
       await db.prepare(alterSql).run();

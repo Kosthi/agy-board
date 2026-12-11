@@ -3,6 +3,7 @@ import {
   getBoardTitle,
   getTrackingStartAt,
   type Env,
+  type MemberDeviceRow,
   type MemberQuotaSnapshotRow,
   type MemberRow,
   type QuotaPoolCycleRow,
@@ -20,6 +21,7 @@ import {
 } from "./pricing.js";
 import {
   buildSharedQuotaOverview,
+  deviceLabel,
   HOUR_MS,
   resolveMemberAllocations,
   round1,
@@ -32,15 +34,6 @@ const ONLINE_THRESHOLD_MS = 15 * 60_000;
 
 export type BoardPeriod = "today" | "7d" | "30d";
 export type SourceFilter = "all" | "desktop" | "cli";
-
-export interface MemberDeviceRow {
-  member_id: string;
-  device_id: string;
-  platform: string | null;
-  client_version: string | null;
-  first_seen_at: number;
-  last_seen_at: number;
-}
 
 export interface TrendMemberSlice {
   memberId: string;
@@ -284,6 +277,7 @@ export async function buildBoardPayload(params: {
     snapshots,
     cycles,
     buckets: allBucketsUnfiltered,
+    devices: deviceRows,
     dynamicRates,
     trackingStartAt,
     now,
@@ -306,10 +300,8 @@ export async function buildBoardPayload(params: {
   for (const d of deviceRows) {
     if (!activeMemberIds.has(d.member_id)) continue;
     const list = devicesByMember.get(d.member_id) ?? [];
-    const cleanId = String(d.device_id || "").trim();
     list.push({
-      tag: cleanId ? `#${cleanId.slice(-4)}` : "#dev",
-      platform: d.platform || "Desktop",
+      ...deviceLabel(d),
       clientVersion: d.client_version || "0.1.1",
       lastSeenAt: Number(d.last_seen_at) || 0,
     });

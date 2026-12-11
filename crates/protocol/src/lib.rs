@@ -11,6 +11,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sync_request_marks_only_batches_followed_by_more() {
+        let mut req: SyncRequest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "syncMode": "delta",
+            "deviceId": "dev-0001",
+            "client": { "kind": "cli", "version": "0.1.3" },
+            "account": { "emailHash": null, "source": "none", "status": "unknown" },
+            "syncedAt": 0,
+            "lookbackDays": 31,
+            "buckets": []
+        }))
+        .unwrap();
+        // Requests from older clients carry no flag: each one is a whole sync
+        let json = |r: &SyncRequest| serde_json::to_string(r).unwrap();
+        assert!(!req.more_batches);
+        assert!(!json(&req).contains("moreBatches"));
+        req.more_batches = true;
+        assert!(json(&req).contains("\"moreBatches\":true"));
+    }
+
+    #[test]
     fn email_hash_and_mask_never_leak_plaintext() {
         let h = hash_email_sha256("  Alice.Family@Gmail.com ").unwrap();
         assert_eq!(h.len(), 64);
