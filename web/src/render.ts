@@ -332,9 +332,10 @@ function renderExpandedMemberDetail(
       const uPct = sh?.usageSharePct ?? 0;
       const dPct = sh?.attributedDropPct ?? 0;
       // Shares only count usage up to the first reading of the pool's current value; later usage waits
-      // until the pool drops again
+      // until the pool drops again. Only shown with an attributable drop: a partial cycle without one may
+      // have its current value first read before its baseline.
       const readHint =
-        p.observedAt && (p.consumedPct ?? 0) > 0
+        p.observedAt && (p.dropPct ?? 0) > 0
           ? ` · ${
               zh
                 ? now - p.observedAt < 60_000
