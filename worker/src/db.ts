@@ -63,12 +63,6 @@ export interface MemberQuotaSnapshotRow {
   third_party_5h_reset_at: number | null;
   third_party_weekly_pct: number | null;
   third_party_weekly_reset_at: number | null;
-  // Per-pool observation time: a report that omits a pool keeps that pool's older value AND its older time.
-  // NULL on rows written before these columns existed -> fall back to the row-level observed_at.
-  gemini_5h_observed_at: number | null;
-  gemini_weekly_observed_at: number | null;
-  third_party_5h_observed_at: number | null;
-  third_party_weekly_observed_at: number | null;
   observed_at: number;
   updated_at: number;
 }
@@ -166,10 +160,6 @@ export const INIT_STATEMENTS: readonly string[] = [
     third_party_5h_reset_at INTEGER,
     third_party_weekly_pct REAL,
     third_party_weekly_reset_at INTEGER,
-    gemini_5h_observed_at INTEGER,
-    gemini_weekly_observed_at INTEGER,
-    third_party_5h_observed_at INTEGER,
-    third_party_weekly_observed_at INTEGER,
     observed_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -225,10 +215,6 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   for (const alterSql of [
     "ALTER TABLE web_sessions ADD COLUMN user_id TEXT",
     "ALTER TABLE members ADD COLUMN quota_pct REAL",
-    "ALTER TABLE member_quota_snapshots ADD COLUMN gemini_5h_observed_at INTEGER",
-    "ALTER TABLE member_quota_snapshots ADD COLUMN gemini_weekly_observed_at INTEGER",
-    "ALTER TABLE member_quota_snapshots ADD COLUMN third_party_5h_observed_at INTEGER",
-    "ALTER TABLE member_quota_snapshots ADD COLUMN third_party_weekly_observed_at INTEGER",
     "ALTER TABLE quota_pool_cycles ADD COLUMN baseline_observed_at INTEGER",
     "ALTER TABLE member_devices ADD COLUMN last_coverage_at INTEGER",
   ]) {

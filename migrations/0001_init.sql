@@ -75,11 +75,6 @@ CREATE TABLE IF NOT EXISTS member_quota_snapshots (
   third_party_5h_reset_at INTEGER,
   third_party_weekly_pct REAL,
   third_party_weekly_reset_at INTEGER,
-  -- 各池各自的观测时间：某次上报缺少某个池时，该池保留旧值和旧时间
-  gemini_5h_observed_at INTEGER,
-  gemini_weekly_observed_at INTEGER,
-  third_party_5h_observed_at INTEGER,
-  third_party_weekly_observed_at INTEGER,
   observed_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

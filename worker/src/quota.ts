@@ -40,13 +40,6 @@ export interface PoolSpec {
     | "third_party_5h_reset_at"
     | "third_party_weekly_reset_at"
   >;
-  observedCol: keyof Pick<
-    MemberQuotaSnapshotRow,
-    | "gemini_5h_observed_at"
-    | "gemini_weekly_observed_at"
-    | "third_party_5h_observed_at"
-    | "third_party_weekly_observed_at"
-  >;
 }
 
 export const POOL_SPECS: readonly PoolSpec[] = [
@@ -58,7 +51,6 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 5,
     pctCol: "gemini_5h_pct",
     resetCol: "gemini_5h_reset_at",
-    observedCol: "gemini_5h_observed_at",
   },
   {
     id: "gemini-weekly",
@@ -68,7 +60,6 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 168,
     pctCol: "gemini_weekly_pct",
     resetCol: "gemini_weekly_reset_at",
-    observedCol: "gemini_weekly_observed_at",
   },
   {
     id: "3p-5h",
@@ -78,7 +69,6 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 5,
     pctCol: "third_party_5h_pct",
     resetCol: "third_party_5h_reset_at",
-    observedCol: "third_party_5h_observed_at",
   },
   {
     id: "3p-weekly",
@@ -88,7 +78,6 @@ export const POOL_SPECS: readonly PoolSpec[] = [
     durationHours: 168,
     pctCol: "third_party_weekly_pct",
     resetCol: "third_party_weekly_reset_at",
-    observedCol: "third_party_weekly_observed_at",
   },
 ];
 
@@ -229,11 +218,6 @@ const SAME_PCT_EPS = 0.05;
 function pickLowerReading(a: TimedReading, b: TimedReading): TimedReading {
   if (Math.abs(a.pct - b.pct) >= SAME_PCT_EPS) return a.pct < b.pct ? a : b;
   return { pct: Math.min(a.pct, b.pct), observedAt: Math.min(a.observedAt, b.observedAt) };
-}
-
-/** When this pool's value in the snapshot was read (rows from before per-pool columns use the row time). */
-function snapshotPoolObservedAt(s: MemberQuotaSnapshotRow, spec: PoolSpec, now: number): number {
-  return Number(s[spec.observedCol]) || Number(s.observed_at) || now;
 }
 
 function normalizePlanTier(raw: unknown): string {
@@ -432,44 +416,28 @@ export async function upsertMemberQuotaAndCycles(
   now: number,
   trackingStartAt: number | null,
 ): Promise<void> {
-  // A pool missing from this report keeps its older value AND its older observation time, so the
-  // row-level observed_at (last report) never makes a stale pool value look freshly read.
-  // (Pre-existing rows without per-pool times fall back to their previous row-level observed_at.)
-  const observedIfReported = (pct: number | null) => (pct !== null ? parsed.observedAt : null);
   await db
     .prepare(
       `INSERT INTO member_quota_snapshots (
         member_id, plan_tier, account_label, source,
-        gemini_5h_pct, gemini_5h_reset_at, gemini_5h_observed_at,
-        gemini_weekly_pct, gemini_weekly_reset_at, gemini_weekly_observed_at,
-        third_party_5h_pct, third_party_5h_reset_at, third_party_5h_observed_at,
-        third_party_weekly_pct, third_party_weekly_reset_at, third_party_weekly_observed_at,
+        gemini_5h_pct, gemini_5h_reset_at,
+        gemini_weekly_pct, gemini_weekly_reset_at,
+        third_party_5h_pct, third_party_5h_reset_at,
+        third_party_weekly_pct, third_party_weekly_reset_at,
         observed_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (member_id) DO UPDATE SET
         plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE member_quota_snapshots.plan_tier END,
         account_label = CASE WHEN excluded.account_label != '' THEN excluded.account_label ELSE member_quota_snapshots.account_label END,
         source = excluded.source,
         gemini_5h_pct = COALESCE(excluded.gemini_5h_pct, member_quota_snapshots.gemini_5h_pct),
         gemini_5h_reset_at = CASE WHEN excluded.gemini_5h_pct IS NOT NULL THEN excluded.gemini_5h_reset_at ELSE member_quota_snapshots.gemini_5h_reset_at END,
-        gemini_5h_observed_at = CASE WHEN excluded.gemini_5h_pct IS NOT NULL THEN excluded.gemini_5h_observed_at
-          WHEN member_quota_snapshots.gemini_5h_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.gemini_5h_observed_at, member_quota_snapshots.observed_at)
-          ELSE NULL END,
         gemini_weekly_pct = COALESCE(excluded.gemini_weekly_pct, member_quota_snapshots.gemini_weekly_pct),
         gemini_weekly_reset_at = CASE WHEN excluded.gemini_weekly_pct IS NOT NULL THEN excluded.gemini_weekly_reset_at ELSE member_quota_snapshots.gemini_weekly_reset_at END,
-        gemini_weekly_observed_at = CASE WHEN excluded.gemini_weekly_pct IS NOT NULL THEN excluded.gemini_weekly_observed_at
-          WHEN member_quota_snapshots.gemini_weekly_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.gemini_weekly_observed_at, member_quota_snapshots.observed_at)
-          ELSE NULL END,
         third_party_5h_pct = COALESCE(excluded.third_party_5h_pct, member_quota_snapshots.third_party_5h_pct),
         third_party_5h_reset_at = CASE WHEN excluded.third_party_5h_pct IS NOT NULL THEN excluded.third_party_5h_reset_at ELSE member_quota_snapshots.third_party_5h_reset_at END,
-        third_party_5h_observed_at = CASE WHEN excluded.third_party_5h_pct IS NOT NULL THEN excluded.third_party_5h_observed_at
-          WHEN member_quota_snapshots.third_party_5h_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.third_party_5h_observed_at, member_quota_snapshots.observed_at)
-          ELSE NULL END,
         third_party_weekly_pct = COALESCE(excluded.third_party_weekly_pct, member_quota_snapshots.third_party_weekly_pct),
         third_party_weekly_reset_at = CASE WHEN excluded.third_party_weekly_pct IS NOT NULL THEN excluded.third_party_weekly_reset_at ELSE member_quota_snapshots.third_party_weekly_reset_at END,
-        third_party_weekly_observed_at = CASE WHEN excluded.third_party_weekly_pct IS NOT NULL THEN excluded.third_party_weekly_observed_at
-          WHEN member_quota_snapshots.third_party_weekly_pct IS NOT NULL THEN COALESCE(member_quota_snapshots.third_party_weekly_observed_at, member_quota_snapshots.observed_at)
-          ELSE NULL END,
         observed_at = excluded.observed_at,
         updated_at = excluded.updated_at`,
     )
@@ -480,16 +448,12 @@ export async function upsertMemberQuotaAndCycles(
       parsed.source,
       parsed.gemini5hPct,
       parsed.gemini5hResetAt,
-      observedIfReported(parsed.gemini5hPct),
       parsed.geminiWeeklyPct,
       parsed.geminiWeeklyResetAt,
-      observedIfReported(parsed.geminiWeeklyPct),
       parsed.thirdParty5hPct,
       parsed.thirdParty5hResetAt,
-      observedIfReported(parsed.thirdParty5hPct),
       parsed.thirdPartyWeeklyPct,
       parsed.thirdPartyWeeklyResetAt,
-      observedIfReported(parsed.thirdPartyWeeklyPct),
       parsed.observedAt,
       now,
     )
@@ -519,7 +483,7 @@ export async function upsertMemberQuotaAndCycles(
           memberId: s.member_id,
           pct: Number(pct),
           resetAt: s[spec.resetCol] ? Number(s[spec.resetCol]) : null,
-          observedAt: snapshotPoolObservedAt(s, spec, now),
+          observedAt: Number(s.observed_at) || now,
         });
       }
     }
@@ -849,7 +813,7 @@ export function buildSharedQuotaOverview(params: {
           memberId: s.member_id,
           pct: Number(pct),
           resetAt: s[spec.resetCol] ? Number(s[spec.resetCol]) : null,
-          observedAt: snapshotPoolObservedAt(s, spec, now),
+          observedAt: Number(s.observed_at) || now,
         });
       }
     }
