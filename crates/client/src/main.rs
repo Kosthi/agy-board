@@ -392,11 +392,22 @@ fn cmd_status(home: &Path, period: &str, local_only: bool) -> Result<(), String>
         );
         for p in &board.shared_quota.pools {
             if let Some(pct) = p.remaining_pct {
-                let drop_info = p
-                    .drop_pct
-                    .filter(|&d| d > 0.0)
-                    .map(|d| format!(" · 本周期掉点 -{d:.1}%"))
-                    .unwrap_or_default();
+                let used = 100.0 - pct;
+                let drop_info = if p.partial_cycle && used > 0.1 {
+                    // Began before tracking start: only the drop since the first reading after it is attributed
+                    match (p.baseline_observed_at, p.drop_pct.unwrap_or(0.0)) {
+                        (None, _) => format!(" · 本周期已用 {used:.1}%，待起算后读数"),
+                        (Some(_), d) if d > 0.0 => {
+                            format!(" · 本周期已用 {used:.1}%，起算后掉点 -{d:.1}%")
+                        }
+                        (Some(_), _) => format!(" · 本周期已用 {used:.1}%，起算后未掉点"),
+                    }
+                } else {
+                    p.drop_pct
+                        .filter(|&d| d > 0.0)
+                        .map(|d| format!(" · 本周期掉点 -{d:.1}%"))
+                        .unwrap_or_default()
+                };
                 println!(
                     "  {:<18} [{}] {:>5.1}% 剩余 ({}){}",
                     p.label,

@@ -203,7 +203,13 @@ function renderQuotaMiniCell(
   const pctStr = pct !== null ? `${Math.round(pct)}%` : "—";
   const widthPct = pct !== null ? Math.max(2, Math.min(100, pct)) : 0;
   const dropHint = pool?.partialCycle
-    ? ` (本周期已用 ${(pool.consumedPct ?? 0).toFixed(1)}%，${pool.dropPct ? `起算后掉点 -${pool.dropPct.toFixed(1)}%` : "起算后未掉点"})`
+    ? ` (本周期已用 ${(pool.consumedPct ?? 0).toFixed(1)}%，${
+        pool.baselineObservedAt === null
+          ? "待起算后读数"
+          : pool.dropPct
+            ? `起算后掉点 -${pool.dropPct.toFixed(1)}%`
+            : "起算后未掉点"
+      })`
     : pool?.dropPct
       ? ` (周期掉点 -${pool.dropPct.toFixed(1)}%)`
       : "";
@@ -1096,7 +1102,11 @@ export function renderApp(state: UiState): string {
       // What is left out is everything used before the first reading after the start, not only before the start.
       const used = partialPools.map((p) => `${poolShortLabel(p, zh)} ${(p.consumedPct ?? 0).toFixed(1)}%`);
       const awaiting = partialPools.filter((p) => p.baselineObservedAt === null).map((p) => poolShortLabel(p, zh));
-      statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 起算后未消耗" : "✓ No drop since tracking start"}</span>`;
+      // Until a pool has its first reading after the start, nothing is known about its drop since then
+      statusBadge =
+        awaiting.length > 0
+          ? `<span class="ntag ntag-gray">${zh ? "⏳ 待起算后读数" : "Awaiting reading since tracking start"}</span>`
+          : `<span class="ntag ntag-good">${zh ? "✓ 起算后未消耗" : "✓ No drop since tracking start"}</span>`;
       reconciliationSub = zh
         ? `本周期始于统计起算之前，起算后首次读数前已用的 ${used.join("、")} 不参与分摊${
             awaiting.length > 0 ? `；${awaiting.join("、")} 还在等这次读数` : ""
