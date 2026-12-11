@@ -581,7 +581,7 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
                 ? `<form class="form-grid" data-edit-member-id="${escapeHtml(m.id)}" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--hairline)">
                      <div class="field">
                        <label>${zh ? "约定周限额比例 %（留空则自动均分剩余份额）" : "Allocated Weekly Share % (blank = auto equal)"}</label>
-                       <input type="number" name="quotaPct" min="1" max="100" step="0.5" value="${m.isCustomQuota && m.customQuotaPct !== null ? escapeHtml(String(Number(m.customQuotaPct.toFixed(1)))) : ""}" placeholder="${zh ? "留空 = 自动均分" : "Blank = auto equal"}" />
+                       <input type="number" name="quotaPct" min="1" max="100" step="0.1" value="${m.isCustomQuota && m.customQuotaPct !== null ? escapeHtml(String(Number(m.customQuotaPct.toFixed(1)))) : ""}" placeholder="${zh ? "留空 = 自动均分" : "Blank = auto equal"}" />
                      </div>
                      <div class="field">
                        <label>${zh ? "成员昵称" : "Member Name"}</label>
@@ -642,7 +642,7 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
         </div>
         <div class="field">
           <label>${zh ? "约定周限额比例 %（留空自动均分）" : "Allocated Weekly Share % (blank = auto equal)"}</label>
-          <input type="number" name="quotaPct" min="1" max="100" step="0.5" placeholder="${zh ? "例如：25" : "e.g. 25"}" />
+          <input type="number" name="quotaPct" min="1" max="100" step="0.1" placeholder="${zh ? "例如：25" : "e.g. 25"}" />
         </div>
         <div class="field">
           <label>${zh ? "顺便开通网页登录用户名（可选）" : "Web Username (optional)"}</label>
@@ -1050,7 +1050,11 @@ export function renderApp(state: UiState): string {
           .map((x) => {
             const used = `${x.label} ${(x.p?.consumedPct ?? 0).toFixed(1)}%`;
             if (!x.p?.partialCycle) return used;
-            // Cycle began before tracking start: say how much of it can be attributed
+            // Cycle began before tracking start: say how much of it can be attributed, which is
+            // unknown until the first reading since the start
+            if (x.p.baselineObservedAt === null) {
+              return zh ? `${used}（待起算后读数）` : `${used} (awaiting reading since tracking start)`;
+            }
             const since = (x.p.dropPct ?? 0).toFixed(1);
             return zh ? `${used}（起算后 ${since}%）` : `${used} (${since}% since tracking start)`;
           })

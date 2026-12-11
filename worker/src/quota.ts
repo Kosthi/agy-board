@@ -1067,11 +1067,15 @@ export function buildSharedQuotaOverview(params: {
   let overallMissingDetails = everyoneMissing;
 
   if (evalPools.length > 0) {
-    const worst =
-      evalPools.find((p) => p.reconciliationStatus === "unattributed") ||
-      evalPools.find((p) => p.reconciliationStatus === "pending_sync") ||
-      evalPools.find((p) => p.reconciliationStatus === "reconciled") ||
-      evalPools[0]!;
+    const status =
+      (["unattributed", "pending_sync", "reconciled"] as const).find((s) =>
+        evalPools.some((p) => p.reconciliationStatus === s),
+      ) ?? evalPools[0]!.reconciliationStatus;
+    // Pools keep their own reading time. A device counts only once it synced at/after a reading, so among
+    // pools in this status the latest reading awaits every device the others do: its list is complete.
+    const worst = evalPools
+      .filter((p) => p.reconciliationStatus === status)
+      .reduce((a, b) => ((b.observedAt ?? now) > (a.observedAt ?? now) ? b : a));
     overallStatus = worst.reconciliationStatus;
     overallCovered = worst.coveredMembers;
     overallMissing = worst.missingMembers;

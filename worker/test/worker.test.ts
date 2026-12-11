@@ -1689,4 +1689,51 @@ describe("per-device sync coverage", () => {
       vi.useRealTimers();
     }
   });
+
+  it("sums up from the weekly pool read last when both weekly pools wait for syncs", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      await addMember(env, "Carol", "carol@gmail.com");
+      const weekly = (gemini: number | null, claude: number) => ({
+        source: "agy-usage-cli",
+        observedAt: Date.now(),
+        buckets: {
+          ...(gemini !== null
+            ? { "gemini-weekly": { remainingFraction: gemini, resetTime: new Date(t0 + 3 * DAY).toISOString() } }
+            : {}),
+          "3p-weekly": { remainingFraction: claude, resetTime: new Date(t0 + 5 * DAY).toISOString() },
+        },
+      });
+      await syncAs(env, bob, {
+        subscriptionQuota: weekly(0.9, 0.9),
+        buckets: [carbonBucket(t0, 1), { ...carbonBucket(t0, 1), model: "claude-opus-5-5" }],
+      });
+      vi.setSystemTime(t0 + 5 * MIN);
+      await syncAs(env, alice, {});
+      // A later report without the Gemini pool: Gemini keeps its t0 reading, which Alice's sync covers,
+      // while the newer Claude reading still waits for her
+      vi.setSystemTime(t0 + 10 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weekly(null, 0.85) });
+
+      const board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly")).toMatchObject({
+        observedAt: t0,
+        reconciliationStatus: "pending_sync",
+        coveredMembers: 2,
+      });
+      expect(poolOf(board, "3p-weekly")).toMatchObject({
+        observedAt: t0 + 10 * MIN,
+        reconciliationStatus: "pending_sync",
+        coveredMembers: 1,
+      });
+      expect(board.sharedQuota).toMatchObject({ coveredMembers: 1, missingMembers: ["Alice", "Carol"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
