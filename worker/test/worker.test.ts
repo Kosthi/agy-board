@@ -1531,14 +1531,19 @@ describe("cycles that began before trackingStartAt", () => {
     expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
 
     // Start moved past every reading (to this hour; starts take effect on full hours): nothing is
-    // attributed until the next reading, which becomes the baseline
+    // attributed until the next reading, which becomes the baseline even when the pool has not moved
+    // (equal readings keep the earlier time, which here predates the start)
     expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: thisHour })).status).toBe(200);
     gw = poolOf(await boardFor(env, alice), "gemini-weekly");
     expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: null });
-    const nextReadAt = Date.now();
-    await syncAs(env, alice, { subscriptionQuota: weekly(nextReadAt, 0.45) });
+    const sameReadAt = Date.now();
+    await syncAs(env, bob, { subscriptionQuota: weekly(sameReadAt, 0.5) });
     gw = poolOf(await boardFor(env, alice), "gemini-weekly");
-    expect(gw).toMatchObject({ consumedPct: 55, dropPct: 0, partialCycle: true, baselineObservedAt: nextReadAt });
+    expect(gw).toMatchObject({ consumedPct: 50, dropPct: 0, partialCycle: true, baselineObservedAt: sameReadAt });
+    // The pool then drops: all of that drop is since the baseline
+    await syncAs(env, alice, { subscriptionQuota: weekly(Date.now(), 0.45) });
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ consumedPct: 55, dropPct: 5, partialCycle: true, baselineObservedAt: sameReadAt });
   });
 });
 

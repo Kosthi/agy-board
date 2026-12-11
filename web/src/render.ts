@@ -202,7 +202,7 @@ function renderQuotaMiniCell(
   const tone = quotaTone(pct);
   const pctStr = pct !== null ? `${Math.round(pct)}%` : "—";
   const widthPct = pct !== null ? Math.max(2, Math.min(100, pct)) : 0;
-  const dropHint = pool?.partialCycle
+  const dropHint = pool?.partialCycle && (pool.consumedPct ?? 0) > 0.1
     ? ` (本周期已用 ${(pool.consumedPct ?? 0).toFixed(1)}%，${
         pool.baselineObservedAt === null
           ? "待起算后读数"
@@ -345,7 +345,7 @@ function renderExpandedMemberDetail(
           : "";
       // Cycles that began before tracking start only attribute the drop since their baseline reading
       const baselineHint =
-        p.partialCycle && (p.consumedPct ?? 0) > 0
+        p.partialCycle && (p.consumedPct ?? 0) > 0.1
           ? ` · ${
               p.baselineObservedAt !== null
                 ? zh
@@ -1056,7 +1056,7 @@ export function renderApp(state: UiState): string {
       : `${zh ? "周池已用" : "Wk used"} ${weeklyUsedParts
           .map((x) => {
             const used = `${x.label} ${(x.p?.consumedPct ?? 0).toFixed(1)}%`;
-            if (!x.p?.partialCycle) return used;
+            if (!x.p?.partialCycle || (x.p.consumedPct ?? 0) <= 0.1) return used;
             // Cycle began before tracking start: say how much of it can be attributed, which is
             // unknown until the first reading since the start
             if (x.p.baselineObservedAt === null) {
@@ -1174,7 +1174,7 @@ export function renderApp(state: UiState): string {
       : "";
   // Weekly estimates are only as fresh as the oldest reading behind a weekly pool that has a drop
   const weeklyReadTimes = sq.configured
-    ? [gw, tpw].flatMap((p) => (p?.observedAt && (p.consumedPct ?? 0) > 0 ? [p.observedAt] : []))
+    ? [gw, tpw].flatMap((p) => (p?.observedAt && (p.dropPct ?? 0) > 0 ? [p.observedAt] : []))
     : [];
   const weeklyReadAt = weeklyReadTimes.length > 0 ? Math.min(...weeklyReadTimes) : null;
   const weeklyReadHint =

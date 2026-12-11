@@ -532,7 +532,22 @@ export async function upsertMemberQuotaAndCycles(
         baselineObservedAt = Number(prev.observed_at);
       } else {
         startPct = remainingPct;
-        baselineObservedAt = observedAt;
+        // Equal readings keep the earlier time, so the cycle's value may have been first read before
+        // trackingStartAt. A report read after it that shows the same value is then the first reading since.
+        const reportedPct = {
+          "gemini-5h": parsed.gemini5hPct,
+          "gemini-weekly": parsed.geminiWeeklyPct,
+          "3p-5h": parsed.thirdParty5hPct,
+          "3p-weekly": parsed.thirdPartyWeeklyPct,
+        }[spec.id];
+        baselineObservedAt =
+          trackingStartAt !== null &&
+          observedAt < trackingStartAt &&
+          parsed.observedAt >= trackingStartAt &&
+          reportedPct !== null &&
+          Math.abs(reportedPct - remainingPct) < SAME_PCT_EPS
+            ? parsed.observedAt
+            : observedAt;
       }
     }
 
