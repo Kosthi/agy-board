@@ -594,7 +594,7 @@ export async function buildBoardPayload(params: {
       source: dynamicPricing.snapshot?.source ?? "builtin",
       modelCount: dynamicPricing.snapshot?.modelCount ?? 0,
     },
-    serverVersion: "0.1.4",
+    serverVersion: "0.1.5",
     period,
     sourceFilter,
     generatedAt: now,

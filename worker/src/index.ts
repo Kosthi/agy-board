@@ -80,7 +80,7 @@ app.use("*", async (c, next) => {
 
 app.get("/api/health", async (c) => {
   const boardTitle = await getBoardTitle(c.env.DB, c.env);
-  return c.json({ ok: true, service: "agy-board", version: "0.1.4", boardTitle });
+  return c.json({ ok: true, service: "agy-board", version: "0.1.5", boardTitle });
 });
 
 // Public pre-login handshake: reveals ONLY whether initial setup is needed & current session status (zero board data).
