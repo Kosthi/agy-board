@@ -1232,6 +1232,38 @@ describe("shared-pool drop attribution", () => {
     expect(gw.reconciliationStatus).toBe("reconciled");
   });
 
+  it("clears a member's pool that a later report leaves out instead of keeping it under the new time", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      const report = (observedAt: number, buckets: Record<string, unknown>) => ({
+        source: "agy-usage-cli",
+        observedAt,
+        buckets,
+      });
+      vi.setSystemTime(t0);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      // An unused 5h pool is full and has no reset time
+      await syncAs(env, alice, { subscriptionQuota: report(t0, { "3p-5h": { remainingFraction: 1 } }) });
+      vi.setSystemTime(t0 + 5 * 60_000);
+      const resetTime = new Date(t0 + 4 * HOUR).toISOString();
+      await syncAs(env, bob, { subscriptionQuota: report(t0 + 5 * 60_000, { "3p-5h": { remainingFraction: 0.9, resetTime } }) });
+
+      // Alice's next report could not read 3p-5h. Kept under this report's time, her old 100% with no
+      // reset time would look like an early reset and wipe Bob's cycle.
+      vi.setSystemTime(t0 + 30 * 60_000);
+      await syncAs(env, alice, {
+        subscriptionQuota: report(t0 + 30 * 60_000, { "gemini-weekly": { remainingFraction: 0.8, resetTime } }),
+      });
+      const tp5 = poolOf(await boardFor(env, alice), "3p-5h");
+      expect(tp5).toMatchObject({ remainingPct: 90, observedAt: t0 + 5 * 60_000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the time of the lowest reading when a newer report of the same cycle reads higher", async () => {
     const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
     const alice = await addMember(env, "Alice", "alice@gmail.com");

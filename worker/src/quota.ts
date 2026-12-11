@@ -416,6 +416,9 @@ export async function upsertMemberQuotaAndCycles(
   now: number,
   trackingStartAt: number | null,
 ): Promise<void> {
+  // A member's snapshot is exactly their latest report. A pool it leaves out (the client could not read
+  // it) is cleared rather than kept: the row's observed_at moves to this report, so a kept value would
+  // look freshly read. The pool's history stays in quota_pool_cycles.
   await db
     .prepare(
       `INSERT INTO member_quota_snapshots (
@@ -430,14 +433,14 @@ export async function upsertMemberQuotaAndCycles(
         plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE member_quota_snapshots.plan_tier END,
         account_label = CASE WHEN excluded.account_label != '' THEN excluded.account_label ELSE member_quota_snapshots.account_label END,
         source = excluded.source,
-        gemini_5h_pct = COALESCE(excluded.gemini_5h_pct, member_quota_snapshots.gemini_5h_pct),
-        gemini_5h_reset_at = CASE WHEN excluded.gemini_5h_pct IS NOT NULL THEN excluded.gemini_5h_reset_at ELSE member_quota_snapshots.gemini_5h_reset_at END,
-        gemini_weekly_pct = COALESCE(excluded.gemini_weekly_pct, member_quota_snapshots.gemini_weekly_pct),
-        gemini_weekly_reset_at = CASE WHEN excluded.gemini_weekly_pct IS NOT NULL THEN excluded.gemini_weekly_reset_at ELSE member_quota_snapshots.gemini_weekly_reset_at END,
-        third_party_5h_pct = COALESCE(excluded.third_party_5h_pct, member_quota_snapshots.third_party_5h_pct),
-        third_party_5h_reset_at = CASE WHEN excluded.third_party_5h_pct IS NOT NULL THEN excluded.third_party_5h_reset_at ELSE member_quota_snapshots.third_party_5h_reset_at END,
-        third_party_weekly_pct = COALESCE(excluded.third_party_weekly_pct, member_quota_snapshots.third_party_weekly_pct),
-        third_party_weekly_reset_at = CASE WHEN excluded.third_party_weekly_pct IS NOT NULL THEN excluded.third_party_weekly_reset_at ELSE member_quota_snapshots.third_party_weekly_reset_at END,
+        gemini_5h_pct = excluded.gemini_5h_pct,
+        gemini_5h_reset_at = excluded.gemini_5h_reset_at,
+        gemini_weekly_pct = excluded.gemini_weekly_pct,
+        gemini_weekly_reset_at = excluded.gemini_weekly_reset_at,
+        third_party_5h_pct = excluded.third_party_5h_pct,
+        third_party_5h_reset_at = excluded.third_party_5h_reset_at,
+        third_party_weekly_pct = excluded.third_party_weekly_pct,
+        third_party_weekly_reset_at = excluded.third_party_weekly_reset_at,
         observed_at = excluded.observed_at,
         updated_at = excluded.updated_at`,
     )
