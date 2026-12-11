@@ -549,18 +549,16 @@ pub fn save_quota_report_to_cache(
         .clone()
         .or_else(|| prev.and_then(|p| p.account_label.clone()));
 
-    let mut merged_buckets = prev.map(|p| p.buckets.clone()).unwrap_or_default();
-    for (k, v) in &report.buckets {
-        merged_buckets.insert(k.clone(), v.clone());
-    }
-
+    // Buckets are never merged with the previous report: the slot carries one observed_at, and a pool
+    // missing from this report (agy omits `remaining_fraction` when a pool's remaining count is
+    // unavailable) would otherwise be uploaded again with its old value under the new time.
     let next_slot = QuotaCacheSlot {
         email_hash: report.email_hash.clone(),
         account_label: merged_label.clone(),
         plan_tier: merged_plan_tier.clone(),
         source: report.source.clone(),
         observed_at: report.observed_at,
-        buckets: merged_buckets.clone(),
+        buckets: report.buckets.clone(),
     };
     cache.version = 1;
     cache.last_account_key = account_key.clone();
@@ -574,7 +572,7 @@ pub fn save_quota_report_to_cache(
         plan_tier: merged_plan_tier,
         source: report.source.clone(),
         observed_at: report.observed_at,
-        buckets: merged_buckets,
+        buckets: report.buckets.clone(),
     }
 }
 

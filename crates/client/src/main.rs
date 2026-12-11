@@ -744,6 +744,52 @@ mod tests {
         assert!((rep.buckets["3p-5h"].remaining_fraction - 1.0).abs() < 1e-6);
     }
 
+    #[test]
+    fn a_pool_agy_cannot_read_is_left_out_instead_of_resent_with_its_old_value() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(crate::config::config_dir(home)).unwrap();
+        let hash = hash_email_sha256("alice@gmail.com");
+        let detected = DetectedAccount {
+            email_hash: hash.clone(),
+            masked_email: None,
+            source: "desktop-app-storage".to_string(),
+            desktop_hash: hash.clone(),
+            cli_hash: hash.clone(),
+        };
+        let usage = |weekly: serde_json::Value| {
+            serde_json::json!({
+                "status": "SUCCESS",
+                "command": { "name": "usage", "data": { "groups": [{ "buckets": [
+                    weekly,
+                    { "id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": "2026-12-08T03:00:00Z" }
+                ]}]}}
+            })
+            .to_string()
+        };
+        let first = parse_agy_usage_json_output(
+            &usage(serde_json::json!({ "id": "gemini-weekly", "remaining_fraction": 0.4, "reset_time": "2026-12-08T06:54:52Z" })),
+            &detected,
+            1_000,
+        )
+        .unwrap();
+        crate::quota::save_quota_report_to_cache(home, &first, 1_000);
+
+        // agy omits remaining_fraction when it cannot read a pool's remaining count ("quota info unavailable")
+        let second = parse_agy_usage_json_output(
+            &usage(serde_json::json!({ "id": "gemini-weekly" })),
+            &detected,
+            2_000,
+        )
+        .unwrap();
+        crate::quota::save_quota_report_to_cache(home, &second, 2_000);
+
+        // The next upload carries only what was read at 2_000, not the weekly 40% from 1_000 under that time
+        let upload = read_cached_quota_for_sync(home, hash.as_deref(), hash.as_deref()).unwrap();
+        assert_eq!(upload.observed_at, 2_000);
+        assert_eq!(upload.buckets.keys().collect::<Vec<_>>(), ["gemini-5h"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn agy_probe_handles_old_cli_and_signed_out_gracefully() {
