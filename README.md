@@ -25,6 +25,7 @@
   - 明文邮箱绝不出本机，仅比对 `SHA-256(lowercase(email))`。
   - 仅只读桌面端 `app_storage.json`（`agy.onboarding.lastLoginUsername`）、`state.vscdb`（`antigravityAuthStatus`）及 Hook/`statusLine` JSON 检测当前活跃账号哈希。
   - **切非家庭组账号差额扣除账本**：同一自然小时内临时切换到个人/工作非家庭组账号产生的增量自动记入本地 `excluded` 偏移免计，切回家庭组账号后精准扣除，彻底杜绝串账。
+- **稳定的设备 ID**：新设备 ID 由本机机器 ID（macOS `IOPlatformUUID`、Linux `/etc/machine-id`、Windows `MachineGuid`）加用户目录做 SHA-256 得到，原始机器 ID 不出本机；删掉 `~/.config/agy-board` 后在同一台机器、同一个用户目录下重新加入会得到同一个 ID，本地历史重新上传时按 `MAX` 合并，不会重复计入。已有的设备 ID（`device-id` 文件或 `client.json` 里的 `deviceId`）一律保留不变；读不到机器 ID 时退回随机 ID。
 - **零阻塞 Hook 机制**：
   - `PreInvocation`：**绝不扫库、绝不联网**，`<2ms` 内仅读取本地 `<1KB` 的 `hook-hint.json` 缓存，用于可选温和低余量提醒（绝不锁号阻断）及 `/family` 零 Token 快照展示。
   - `Stop`：检查本地 60s 节流锁，到期时无窗口 `detached` 派生 `agy-board sync --bg` 并立即返回 `{}`，绝不卡顿对话回合。节流窗口内再次触发时，只安排一次窗口结束时的补发（期间已有别的同步就跳过），最后一轮的用量最迟约一个节流间隔后上传，不用等下次使用。
