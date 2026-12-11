@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const SCAN_CACHE_VERSION: u32 = 1;
+const SCAN_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsageRecord {
@@ -33,6 +33,9 @@ struct CachedDbFile {
     mtime_ns: u128,
     db_size: u64,
     wal_size: u64,
+    /// After a checkpoint SQLite writes the WAL again from its start without shrinking it (Antigravity
+    /// caps it at 64 MB), so new turns can leave the database file and the WAL size unchanged.
+    wal_mtime_ns: u128,
     is_index_only: bool,
     records: Vec<TurnUsageRecord>,
 }
@@ -205,12 +208,20 @@ fn file_mtime_ns_and_size(path: &Path) -> Option<(u128, u64, i64)> {
     Some((ns, meta.len(), ms))
 }
 
-fn wal_size_of(db_path: &Path) -> u64 {
+/// Size and modification time of the database's WAL file, (0, 0) when it has none.
+fn wal_size_and_mtime_of(db_path: &Path) -> (u64, u128) {
     let mut os = db_path.as_os_str().to_os_string();
     os.push("-wal");
     fs::metadata(PathBuf::from(os))
-        .map(|m| m.len())
-        .unwrap_or(0)
+        .map(|m| {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (m.len(), mtime_ns)
+        })
+        .unwrap_or((0, 0))
 }
 
 fn collect_db_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -278,13 +289,14 @@ pub fn scan_conversation_roots(
             let Some((mtime_ns, db_size, fallback_ms)) = file_mtime_ns_and_size(&db_path) else {
                 continue;
             };
-            let wal_size = wal_size_of(&db_path);
+            let (wal_size, wal_mtime_ns) = wal_size_and_mtime_of(&db_path);
 
             if use_cache
                 && let Some(cached) = prev_cache.files.get(&key)
                 && cached.mtime_ns == mtime_ns
                 && cached.db_size == db_size
                 && cached.wal_size == wal_size
+                && cached.wal_mtime_ns == wal_mtime_ns
             {
                 if cached.is_index_only {
                     skipped_index_dbs += 1;
@@ -306,6 +318,7 @@ pub fn scan_conversation_roots(
                             mtime_ns,
                             db_size,
                             wal_size,
+                            wal_mtime_ns,
                             is_index_only: true,
                             records: Vec::new(),
                         },
@@ -320,6 +333,7 @@ pub fn scan_conversation_roots(
                             mtime_ns,
                             db_size,
                             wal_size,
+                            wal_mtime_ns,
                             is_index_only: false,
                             records,
                         },
@@ -725,4 +739,50 @@ pub fn aggregate_hourly_buckets(
 
 pub fn default_lookback_days() -> u32 {
     DEFAULT_LOOKBACK_DAYS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{thread, time::Duration};
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_write_after_a_checkpoint_only_moves_the_wal_mtime() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("conversation.db");
+        let conn = Connection::open(&db).unwrap();
+        // As Antigravity opens its conversation databases
+        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+            .unwrap();
+        conn.query_row("PRAGMA journal_size_limit=67108864", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+        conn.execute_batch("CREATE TABLE steps (payload BLOB)")
+            .unwrap();
+        let insert = || {
+            conn.execute("INSERT INTO steps VALUES (randomblob(3000))", [])
+                .unwrap();
+        };
+        for _ in 0..20 {
+            insert();
+        }
+        // After a checkpoint the next write starts the WAL over from its start, keeping its size
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .unwrap();
+        insert();
+        let key = || {
+            let (mtime_ns, db_size, _) = file_mtime_ns_and_size(&db).unwrap();
+            let (wal_size, wal_mtime_ns) = wal_size_and_mtime_of(&db);
+            (mtime_ns, db_size, wal_size, wal_mtime_ns)
+        };
+        let before = key();
+        thread::sleep(Duration::from_millis(50));
+        insert();
+        let after = key();
+
+        assert_eq!((before.0, before.1, before.2), (after.0, after.1, after.2));
+        assert_ne!(before.3, after.3);
+    }
 }
