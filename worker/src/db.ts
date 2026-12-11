@@ -17,7 +17,6 @@ export interface MemberRow {
   active: number;
   created_at: number;
   last_seen_at: number | null;
-  last_coverage_at: number | null;
   last_client_version: string | null;
   last_account_status: string | null;
 }
@@ -30,9 +29,8 @@ export interface MemberDeviceRow {
   first_seen_at: number;
   last_seen_at: number;
   /**
-   * When the device last finished a sync that proves its usage is all on the board (the last batch,
-   * account not mismatched). 0 = never; NULL only on rows from before the column existed, which fall
-   * back to last_seen_at.
+   * When the device last finished a sync that leaves none of its usage off the board (the last batch;
+   * a mismatched sync only without buckets). NULL = never.
    */
   last_coverage_at: number | null;
 }
@@ -123,7 +121,6 @@ export const INIT_STATEMENTS: readonly string[] = [
     active INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER,
-    last_coverage_at INTEGER,
     last_client_version TEXT,
     last_account_status TEXT DEFAULT 'unknown'
   )`,
@@ -228,7 +225,6 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   for (const alterSql of [
     "ALTER TABLE web_sessions ADD COLUMN user_id TEXT",
     "ALTER TABLE members ADD COLUMN quota_pct REAL",
-    "ALTER TABLE members ADD COLUMN last_coverage_at INTEGER",
     "ALTER TABLE member_quota_snapshots ADD COLUMN gemini_5h_observed_at INTEGER",
     "ALTER TABLE member_quota_snapshots ADD COLUMN gemini_weekly_observed_at INTEGER",
     "ALTER TABLE member_quota_snapshots ADD COLUMN third_party_5h_observed_at INTEGER",

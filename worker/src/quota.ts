@@ -178,7 +178,7 @@ export interface MissingSyncMember {
   memberName: string;
   /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
   devices: DeviceLabel[];
-  /** When those devices (or the member, before devices were recorded) last reached the board; null = never. */
+  /** When those devices last reached the board; null = never synced. */
   lastSeenAt: number | null;
 }
 
@@ -297,10 +297,12 @@ export function parseIncomingSubscriptionQuota(
     return null;
   }
 
+  // Capped at arrival: a reporter whose clock runs ahead must not set a reading time its own sync
+  // cannot reach, since a device counts as synced only from the reading time on.
   const rawObs = Number(root.observedAt ?? now);
   const observedAt =
     Number.isFinite(rawObs) && rawObs > QUOTA_EPOCH_SENTINEL_MS
-      ? Math.min(Math.round(rawObs), now + 5 * 60_000)
+      ? Math.min(Math.round(rawObs), now)
       : now;
 
   return {
@@ -746,6 +748,17 @@ export function buildSharedQuotaOverview(params: {
   // They are never part of coverage, member counts, or allocations.
   const removedMembers = (params.removedMembers ?? []).filter((m) => !activeMemberIds.has(m.id));
   const countedMemberIds = new Set([...activeMemberIds, ...removedMembers.map((m) => m.id)]);
+  // A member removed and added again gets a new id, and their client re-uploads the same local history
+  // from the same device under it: count such usage once, under the current member.
+  const bucketIdentity = (b: UsageBucketRow) => `${b.device_id}|${b.bucket_hour_ms}|${b.source}|${b.model}`;
+  const activeBucketIds = new Set(
+    buckets.filter((b) => activeMemberIds.has(b.member_id)).map(bucketIdentity),
+  );
+  const countedBuckets = buckets.filter(
+    (b) =>
+      activeMemberIds.has(b.member_id) ||
+      (countedMemberIds.has(b.member_id) && !activeBucketIds.has(bucketIdentity(b))),
+  );
   const memberNameById = new Map(members.map((m) => [m.id, m.name]));
   const everyoneMissing: MissingSyncMember[] = members.map((m) => ({
     memberId: m.id,
@@ -755,7 +768,7 @@ export function buildSharedQuotaOverview(params: {
   }));
   // The devices each member's sync check waits for: those seen in the last 7 days (older ones are
   // taken as retired), or the latest one when all have gone quiet, so a member never counts as synced
-  // just because they stopped syncing. Members without any device row use their own coverage instead.
+  // just because they stopped syncing. Every sync records its device, so a member without any has never synced.
   const awaitedDevicesByMember = new Map<string, MemberDeviceRow[]>();
   for (const m of members) {
     const own = params.devices
@@ -914,8 +927,7 @@ export function buildSharedQuotaOverview(params: {
     let totalFamilyUsd = 0;
     let totalFamilyTokens = 0;
 
-    for (const b of buckets) {
-      if (!countedMemberIds.has(b.member_id)) continue;
+    for (const b of countedBuckets) {
       if (b.bucket_hour_ms < usageStartHourMs || b.bucket_hour_ms > usageEndHourMs) continue;
       if (classifyModelFamily(b.model) !== spec.family) continue;
 
@@ -937,21 +949,20 @@ export function buildSharedQuotaOverview(params: {
       totalFamilyUsd += usd;
     }
 
-    // Coverage check: has every active family member synced up to `observedAt` (within 2m clock skew
-    // grace) from each device they used recently?
-    const targetSyncMs = (observedAt ?? now) - 120_000;
-    const isCovered = (cov: number) => cov > 0 && cov >= targetSyncMs;
+    // Coverage check: has every active family member synced from each device they used recently since
+    // `observedAt`? A sync even seconds earlier may miss usage the reading already shows.
+    const targetSyncMs = observedAt ?? now;
+    const isCovered = (d: MemberDeviceRow) => {
+      const cov = Number(d.last_coverage_at) || 0;
+      return cov > 0 && cov >= targetSyncMs;
+    };
     const missingMembers: string[] = [];
     const missingDetails: MissingSyncMember[] = [];
     let coveredMembers = 0;
     for (const m of members) {
       const awaited = awaitedDevicesByMember.get(m.id) ?? [];
-      const pending = awaited.filter((d) => !isCovered(Number(d.last_coverage_at ?? d.last_seen_at) || 0));
-      const covered =
-        awaited.length > 0
-          ? pending.length === 0
-          : isCovered(Number(m.last_coverage_at ?? m.last_seen_at ?? 0) || 0);
-      if (covered) {
+      const pending = awaited.filter((d) => !isCovered(d));
+      if (awaited.length > 0 && pending.length === 0) {
         coveredMembers += 1;
         continue;
       }
@@ -960,10 +971,7 @@ export function buildSharedQuotaOverview(params: {
         memberId: m.id,
         memberName: m.name,
         devices: awaited.length > 1 ? pending.map(deviceLabel) : [],
-        lastSeenAt:
-          awaited.length > 0
-            ? Math.max(...pending.map((d) => Number(d.last_seen_at) || 0)) || null
-            : Number(m.last_seen_at) || null,
+        lastSeenAt: Math.max(0, ...pending.map((d) => Number(d.last_seen_at) || 0)) || null,
       });
     }
 

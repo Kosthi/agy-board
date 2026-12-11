@@ -523,34 +523,26 @@ app.post("/api/sync", async (c) => {
   }
 
   const pausedByAccountMismatch = accountStatus === "mismatch";
-  // The client splits a large sync into several requests and marks all but the last with
-  // `moreBatches: true`. Only the last one, with the account not mismatched, proves that this
-  // device's usage up to now is all on the board.
-  const coversDevice = !pausedByAccountMismatch && body.moreBatches !== true;
   const rawBuckets = Array.isArray(body.buckets) ? body.buckets : [];
   if (rawBuckets.length > 1000) {
     return c.json({ ok: false, error: "单批次最多允许上报 1000 个小时桶" }, 400);
   }
+  // Whether this sync leaves none of the device's usage off the board. The client splits a large sync
+  // and marks all but the last request with `moreBatches: true`. A mismatched sync's buckets are
+  // dropped, but the client reports a mismatch only when it has no family usage left to upload, so a
+  // mismatched sync without buckets still counts.
+  const coversDevice =
+    body.moreBatches !== true && (!pausedByAccountMismatch || rawBuckets.length === 0);
 
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
       `UPDATE members
        SET last_seen_at = ?,
-           last_coverage_at = CASE WHEN ? = 0 THEN ? ELSE last_coverage_at END,
            last_client_version = COALESCE(?, last_client_version),
            last_account_status = ?
        WHERE id = ?`,
-    ).bind(
-      now,
-      coversDevice ? 0 : 1,
-      now,
-      clientVersion,
-      accountStatus,
-      member.id,
-    ),
-    // last_coverage_at stays 0 until the device completes a covering sync. A sync that does not cover
-    // keeps the old value; on a row from before the column existed (NULL) it pins the fallback to the
-    // old last_seen_at, so this and later non-covering syncs never count as coverage.
+    ).bind(now, clientVersion, accountStatus, member.id),
+    // last_coverage_at: when the device last finished a sync that covers its usage (NULL = never)
     c.env.DB.prepare(
       `INSERT INTO member_devices (member_id, device_id, platform, client_version, first_seen_at, last_seen_at, last_coverage_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -558,9 +550,8 @@ app.post("/api/sync", async (c) => {
          platform = COALESCE(excluded.platform, member_devices.platform),
          client_version = COALESCE(excluded.client_version, member_devices.client_version),
          last_seen_at = excluded.last_seen_at,
-         last_coverage_at = CASE WHEN excluded.last_coverage_at > 0 THEN excluded.last_coverage_at
-           ELSE COALESCE(member_devices.last_coverage_at, member_devices.last_seen_at) END`,
-    ).bind(member.id, deviceId, platform, clientVersion, now, now, coversDevice ? now : 0),
+         last_coverage_at = COALESCE(excluded.last_coverage_at, member_devices.last_coverage_at)`,
+    ).bind(member.id, deviceId, platform, clientVersion, now, now, coversDevice ? now : null),
   ];
 
   let acceptedBuckets = 0;

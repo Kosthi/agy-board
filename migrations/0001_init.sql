@@ -19,7 +19,6 @@ CREATE TABLE IF NOT EXISTS members (
   active INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
   last_seen_at INTEGER,
-  last_coverage_at INTEGER,
   last_client_version TEXT,
   last_account_status TEXT DEFAULT 'unknown'
 );

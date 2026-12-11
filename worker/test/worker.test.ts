@@ -1310,6 +1310,32 @@ describe("shared-pool drop attribution", () => {
     // Allocations cover current members only: 50% each, Alice used 5 of her 50
     expect(board.members.find((m) => m.name === "Alice")!.personalQuotaUsedPct).toBe(10);
   });
+
+  it("counts usage once when a removed member is added again and re-uploads it from the same device", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const carol = await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const usedHour = Math.floor(now / HOUR) * HOUR - 2 * HOUR;
+    await syncAs(env, carol, { deviceId: "carol-mac-0001", buckets: [carbonBucket(usedHour, 3)] });
+
+    expect((await adminCall(env, "DELETE", `/api/admin/members/${carol.id}`)).status).toBe(200);
+    // Added again under a new id, her client uploads the same local history from the same device
+    const carolAgain = await addMember(env, "Carol", "carol@gmail.com");
+    await syncAs(env, carolAgain, { deviceId: "carol-mac-0001", buckets: [carbonBucket(usedHour, 3)] });
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(now, 0.6, now + 3 * DAY),
+      buckets: [carbonBucket(usedHour, 1)],
+    });
+
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    // $3 + $1 explain the 40 points, with Carol's $3 counted once, under her current membership
+    expect(gw.memberShares.map((s) => [s.memberName, s.attributedDropPct, s.removed ?? false])).toEqual([
+      ["Carol", 30, false],
+      ["Alice", 10, false],
+    ]);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+  });
 });
 
 async function adminCall(env: Env, method: string, path: string, body?: unknown): Promise<Response> {
@@ -1531,7 +1557,7 @@ describe("per-device sync coverage", () => {
   const MIN = 60_000;
   const otherAccount = "f".repeat(64);
 
-  it("waits for each device a member used recently, counting one only after its last batch with the right account", async () => {
+  it("waits for each device a member used recently, counting one only after a sync that leaves none of its usage off the board", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
@@ -1579,17 +1605,24 @@ describe("per-device sync coverage", () => {
         },
       ]);
 
-      // Windows sends the first part of a split sync, then syncs logged into another account: neither counts
+      // Windows sends the first part of a split sync, then syncs logged into another account with usage
+      // the board drops: neither counts
       await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", moreBatches: true });
       sq = (await boardFor(env, bob)).sharedQuota;
       expect(sq.missingMembers).toEqual(["Alice"]);
       // A sync that does not count still shows the device as active
       expect(sq.missingDetails[0]?.lastSeenAt).toBe(t0 + 11 * MIN);
-      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", emailHash: otherAccount });
+      await syncAs(env, alice, {
+        deviceId: "alice-win-c3d4",
+        platform: "Windows",
+        emailHash: otherAccount,
+        buckets: [carbonBucket(t0, 2)],
+      });
       expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
 
-      // A complete sync from Windows: everyone is synced, and the retired laptop is not awaited
-      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows" });
+      // Still logged into the other account, with nothing left to upload: the client reports a mismatch
+      // only then, so Windows counts. Everyone is synced, and the retired laptop is not awaited
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", emailHash: otherAccount });
       sq = (await boardFor(env, bob)).sharedQuota;
       expect(sq).toMatchObject({ reconciliationStatus: "reconciled", coveredMembers: 2, missingMembers: [] });
     } finally {
@@ -1629,7 +1662,7 @@ describe("per-device sync coverage", () => {
     }
   });
 
-  it("a device row from before per-device tracking falls back to its last sync, which a mismatched sync does not move", async () => {
+  it("counts a device only from the reading time on, with reading times capped at their arrival", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
@@ -1638,25 +1671,20 @@ describe("per-device sync coverage", () => {
       const alice = await addMember(env, "Alice", "alice@gmail.com");
       const bob = await addMember(env, "Bob", "bob@gmail.com");
       await syncAs(env, alice, {});
-      // As left by a board from before the column existed
-      await env.DB.prepare("UPDATE member_devices SET last_coverage_at = NULL").run();
-      await syncAs(env, bob, {
-        subscriptionQuota: weeklyQuota(t0, 0.9, t0 + 3 * DAY),
-        buckets: [carbonBucket(t0 - HOUR, 1)],
-      });
-      expect((await boardFor(env, bob)).sharedQuota.reconciliationStatus).toBe("reconciled");
+      // Alice's next turn starts right after her sync and already shows in Bob's reading 30 s later
+      vi.setSystemTime(t0 + 30_000);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 30_000, 0.9, t0 + 3 * DAY) });
+      expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
 
-      // Alice's machine then syncs logged into another account: a later reading still waits for her
-      vi.setSystemTime(t0 + 10 * MIN);
-      await syncAs(env, alice, { emailHash: otherAccount });
-      await syncAs(env, bob, {
-        subscriptionQuota: weeklyQuota(t0 + 10 * MIN, 0.85, t0 + 3 * DAY),
-        buckets: [carbonBucket(t0, 1)],
-      });
-      expect((await boardFor(env, bob)).sharedQuota).toMatchObject({
-        reconciliationStatus: "pending_sync",
-        missingMembers: ["Alice"],
-      });
+      // Bob's clock runs 3 minutes ahead: his reading time is capped at its arrival, so his own sync
+      // covers it, while Alice's sync a minute earlier does not
+      vi.setSystemTime(t0 + MIN);
+      await syncAs(env, alice, {});
+      vi.setSystemTime(t0 + 2 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 5 * MIN, 0.85, t0 + 3 * DAY) });
+      const board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly").observedAt).toBe(t0 + 2 * MIN);
+      expect(board.sharedQuota).toMatchObject({ coveredMembers: 1, missingMembers: ["Alice"] });
     } finally {
       vi.useRealTimers();
     }

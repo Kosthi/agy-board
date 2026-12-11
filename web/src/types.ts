@@ -58,7 +58,7 @@ export interface MissingSyncMember {
   memberName: string;
   /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
   devices: DeviceLabel[];
-  /** When those devices (or the member, before devices were recorded) last reached the board; null = never. */
+  /** When those devices last reached the board; null = never synced. */
   lastSeenAt: number | null;
 }
 
