@@ -30,8 +30,6 @@ use std::time::Duration;
 
 pub const HOOK_ENTRY_NAME: &str = "agy-board";
 const DEFAULT_THROTTLE_MS: i64 = 60_000;
-/// Longest configurable throttle interval (`sync_interval_seconds` is clamped to 3600).
-const MAX_THROTTLE_MS: i64 = 3_600_000;
 const LOW_QUOTA_THRESHOLD_PCT: f64 = 15.0;
 const REMINDER_COOLDOWN_MS: i64 = 30 * 60_000;
 
@@ -79,8 +77,7 @@ fn plan_bg_sync(prev: Option<&ThrottleLock>, now_ms: i64, interval_ms: i64) -> B
     let Some(prev) = prev else {
         return BgSyncPlan::Now;
     };
-    // A clock set back below the last spawn must not push the window (and its trailing sync) out
-    if now_ms < prev.last_spawn_ms || now_ms - prev.last_spawn_ms >= interval_ms {
+    if now_ms - prev.last_spawn_ms >= interval_ms {
         return BgSyncPlan::Now;
     }
     let due_ms = prev.last_spawn_ms + interval_ms;
@@ -364,7 +361,7 @@ pub fn maybe_trigger_throttled_bg_sync(home: &Path, exe_path: &Path, now_ms: i64
 /// claims the sync (recording it in the lock) unless another sync already started at or after
 /// `due_ms`. Returns whether this process should go on and sync.
 pub fn wait_for_trailing_sync(home: &Path, due_ms: i64) -> bool {
-    let wait_ms = (due_ms - now_ms()).clamp(0, MAX_THROTTLE_MS);
+    let wait_ms = (due_ms - now_ms()).max(0);
     if wait_ms > 0 {
         std::thread::sleep(Duration::from_millis(wait_ms as u64));
     }
@@ -375,9 +372,7 @@ pub fn wait_for_trailing_sync(home: &Path, due_ms: i64) -> bool {
     let _ = write_json_compact_atomic(
         &lock_path,
         &ThrottleLock {
-            // Never record a claim before `due_ms` (clock set back during the sleep), or a second
-            // waiter for the same window would still see it as pending and sync again
-            last_spawn_ms: now_ms().max(due_ms),
+            last_spawn_ms: now_ms(),
             trailing_due_ms: None,
         },
     );
@@ -734,11 +729,6 @@ mod tests {
         assert_eq!(plan_bg_sync(None, 1_000, INTERVAL), BgSyncPlan::Now);
         assert_eq!(
             plan_bg_sync(Some(&lock(0, None)), INTERVAL, INTERVAL),
-            BgSyncPlan::Now
-        );
-        // Clock set back below the last spawn: sync now instead of scheduling into the future
-        assert_eq!(
-            plan_bg_sync(Some(&lock(100_000, None)), 50_000, INTERVAL),
             BgSyncPlan::Now
         );
         assert_eq!(

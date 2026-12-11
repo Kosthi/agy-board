@@ -1520,8 +1520,12 @@ describe("cycles that began before trackingStartAt", () => {
     expect((await adminCall(env, "POST", "/api/admin/settings", { boardTitle: "Family" })).status).toBe(200);
     expect(shareOf(poolOf(await boardFor(env, alice), "gemini-weekly"), "Bob").attributedDropPct).toBe(10);
 
-    // Start moved past the baseline but not past Bob's reading: that reading becomes the baseline
+    // Start moved past the baseline but not past Bob's reading: the board awaits a reading until the next
+    // write, which makes Bob's reading (still the pool's lowest) the baseline
     expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: thisHour - HOUR })).status).toBe(200);
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: null, reconciliationStatus: "idle" });
+    await syncAs(env, bob, { subscriptionQuota: weekly(Date.now(), 0.5) });
     gw = poolOf(await boardFor(env, alice), "gemini-weekly");
     expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: bobReadAt, reconciliationStatus: "idle" });
     expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);

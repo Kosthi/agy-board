@@ -872,14 +872,11 @@ export function buildSharedQuotaOverview(params: {
     let startPct: number | null = 100;
     if (partialCycle) {
       const storedAt = currentCycle?.baseline_observed_at;
+      // The write path picks the baseline. One from before a later-moved trackingStartAt waits for the next
+      // write to replace it.
       if (currentCycle && storedAt !== null && storedAt !== undefined && Number(storedAt) >= trackingStartAt) {
         baselineObservedAt = Number(storedAt);
         startPct = Number(currentCycle.start_pct);
-      } else if (currentCycle && Number(currentCycle.observed_at) >= trackingStartAt) {
-        // Baseline predates a later-moved trackingStartAt: the stored reading is the earliest known since
-        // (the next write stores the same choice)
-        baselineObservedAt = Number(currentCycle.observed_at);
-        startPct = Number(currentCycle.remaining_pct);
       } else {
         startPct = remainingPct;
       }
