@@ -126,6 +126,12 @@ agy-board open
 agy-board hook status
 agy-board hook on
 agy-board hook off
+
+# 7. 客户端更新：从 GitHub Release 下载本平台二进制，核对 SHA256SUMS.txt 并自检版本后原地替换
+#    Release 版本在 Hook 触发的后台同步里每天自动检查一次；本地编译的版本不会替换自身
+agy-board update            # 立即检查并安装
+agy-board update --check    # 只检查，不安装
+agy-board update --auto off # 关闭后台自动更新（--auto on 重新开启）
 ```
 
 ---
