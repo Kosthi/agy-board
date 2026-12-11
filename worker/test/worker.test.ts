@@ -1206,7 +1206,7 @@ function shareOf(pool: PoolView, name: string): PoolShareView {
 }
 
 describe("shared-pool drop attribution", () => {
-  it("only attributes usage up to the quota reading, and a partial report keeps the pool's older reading time", async () => {
+  it("only attributes usage up to the quota reading", async () => {
     const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
     const alice = await addMember(env, "Alice", "alice@gmail.com");
     const bob = await addMember(env, "Bob", "bob@gmail.com");
@@ -1223,28 +1223,13 @@ describe("shared-pool drop attribution", () => {
     // Bob (no agy CLI) spends $3 after the reading: not part of that 10% yet.
     await syncAs(env, bob, { buckets: [carbonBucket(Math.floor(now / HOUR) * HOUR, 3)] });
 
-    let gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
     expect(gw.remainingPct).toBe(90);
     expect(gw.observedAt).toBe(readAt);
     expect(shareOf(gw, "Alice").attributedDropPct).toBe(10);
     expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
     expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
     expect(gw.reconciliationStatus).toBe("reconciled");
-
-    // A later report carrying only gemini-5h must not make the old gemini-weekly value look freshly read.
-    await syncAs(env, alice, {
-      subscriptionQuota: {
-        source: "statusline",
-        observedAt: now,
-        buckets: { "gemini-5h": { remainingFraction: 0.7, resetTime: new Date(now + HOUR).toISOString() } },
-      },
-    });
-    const board = await boardFor(env, alice);
-    gw = poolOf(board, "gemini-weekly");
-    expect(gw.observedAt).toBe(readAt);
-    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
-    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
-    expect(poolOf(board, "gemini-5h").observedAt).toBe(now);
   });
 
   it("keeps the time of the lowest reading when a newer report of the same cycle reads higher", async () => {
@@ -1685,6 +1670,40 @@ describe("per-device sync coverage", () => {
       const board = await boardFor(env, bob);
       expect(poolOf(board, "gemini-weekly").observedAt).toBe(t0 + 2 * MIN);
       expect(board.sharedQuota).toMatchObject({ coveredMembers: 1, missingMembers: ["Alice"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the reading time when a later reading shows the same value, and moves it on a 0.1 drop", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      const resetAt = t0 + 3 * DAY;
+      vi.setSystemTime(t0);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      await syncAs(env, alice, { subscriptionQuota: weeklyQuota(t0, 0.9, resetAt), buckets: [carbonBucket(t0, 1)] });
+      vi.setSystemTime(t0 + 5 * MIN);
+      await syncAs(env, bob, {});
+      expect((await boardFor(env, bob)).sharedQuota.reconciliationStatus).toBe("reconciled");
+
+      // Bob's next sync reads the pool again. He used none of it, so it still shows 90%: Alice has not
+      // synced since, but none of her usage can be missing from the 10% drop.
+      vi.setSystemTime(t0 + 20 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 20 * MIN, 0.9, resetAt) });
+      let board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly").observedAt).toBe(t0);
+      // The board still reports when the latest reading arrived
+      expect(board.sharedQuota).toMatchObject({ reconciliationStatus: "reconciled", observedAt: t0 + 20 * MIN });
+
+      // 90.0 -> 89.9 is a new value (|90 - 89.9| computes to just under 0.1): everyone must sync after it
+      vi.setSystemTime(t0 + 30 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 30 * MIN, 0.899, resetAt) });
+      board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly")).toMatchObject({ remainingPct: 89.9, observedAt: t0 + 30 * MIN });
+      expect(board.sharedQuota).toMatchObject({ reconciliationStatus: "pending_sync", missingMembers: ["Alice"] });
     } finally {
       vi.useRealTimers();
     }

@@ -214,13 +214,21 @@ interface TimedReading {
 }
 
 /**
+ * Readings are rounded to 0.1 pt: two within half of that are the same value. (Comparing with `> 0.1`
+ * would make a 0.1 step equal or not depending on floating-point error.)
+ */
+const SAME_PCT_EPS = 0.05;
+
+/**
  * Picks the lower of two readings from the same cycle and keeps the time that reading was taken,
  * so attribution never counts usage that happened after the value it explains.
- * Readings within 0.1 pt are the same value: keep the newer time (nothing was consumed in between).
+ * The same value keeps the earlier time: usage up to then already explains it. Every sync reports all
+ * pools at its own probe time, so taking the later time would let a sync that never touched this pool
+ * make every other device look behind.
  */
 function pickLowerReading(a: TimedReading, b: TimedReading): TimedReading {
-  if (Math.abs(a.pct - b.pct) > 0.1) return a.pct < b.pct ? a : b;
-  return { pct: Math.min(a.pct, b.pct), observedAt: Math.max(a.observedAt, b.observedAt) };
+  if (Math.abs(a.pct - b.pct) >= SAME_PCT_EPS) return a.pct < b.pct ? a : b;
+  return { pct: Math.min(a.pct, b.pct), observedAt: Math.min(a.observedAt, b.observedAt) };
 }
 
 /** When this pool's value in the snapshot was read (rows from before per-pool columns use the row time). */
@@ -373,22 +381,22 @@ export function reconcilePoolConsensus(
     const sameCycle = activeFuture.filter((c) => sameResetWindow(c.rawReset, newest.rawReset));
     const filtered = rejectPeerOutliers(sameCycle);
     filtered.sort((a, b) => {
-      if (Math.abs(a.effPct - b.effPct) > 0.1) return a.effPct - b.effPct;
-      return b.observedAt - a.observedAt;
+      if (Math.abs(a.effPct - b.effPct) >= SAME_PCT_EPS) return a.effPct - b.effPct;
+      return a.observedAt - b.observedAt;
     });
     const winner = filtered[0]!;
     return {
       remainingPct: winner.effPct,
       resetAt: winner.rawReset,
-      // When this value was read (ties already prefer the newest), not the newest report overall:
-      // a newer-but-higher report must not pull usage after the winner into its attribution.
+      // When this value was first read (ties prefer the earliest), not the newest report overall:
+      // a newer report of the same or a higher value must not pull later usage into its attribution.
       observedAt: winner.observedAt,
     };
   }
 
   const filtered = rejectPeerOutliers(annotated);
   filtered.sort((a, b) => {
-    if (Math.abs(b.observedAt - a.observedAt) <= 15 * 60_000 && Math.abs(a.effPct - b.effPct) > 0.1) {
+    if (Math.abs(b.observedAt - a.observedAt) <= 15 * 60_000 && Math.abs(a.effPct - b.effPct) >= SAME_PCT_EPS) {
       return a.effPct - b.effPct;
     }
     return b.observedAt - a.observedAt || a.effPct - b.effPct;
@@ -1085,7 +1093,9 @@ export function buildSharedQuotaOverview(params: {
   return {
     configured,
     planTier,
-    observedAt: latestObserved,
+    // The latest reading received. A pool's own observedAt stays at the first reading of its current
+    // value, so it can be hours old while readings keep arriving.
+    observedAt: validSnapshots[0] ? Number(validSnapshots[0].observed_at) : latestObserved,
     contributorCount: validSnapshots.length,
     latestContributorName,
     reconciliationStatus: overallStatus,

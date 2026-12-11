@@ -325,15 +325,16 @@ function renderExpandedMemberDetail(
       const sh = p.memberShares.find((s) => s.memberId === m.id);
       const uPct = sh?.usageSharePct ?? 0;
       const dPct = sh?.attributedDropPct ?? 0;
-      // Shares only count usage up to the quota reading; later usage waits for the next reading
+      // Shares only count usage up to the first reading of the pool's current value; later usage waits
+      // until the pool drops again
       const readHint =
         p.observedAt && (p.consumedPct ?? 0) > 0
           ? ` · ${
               zh
                 ? now - p.observedAt < 60_000
-                  ? "刚刚读数"
-                  : `读数 ${formatRelativeAgo(p.observedAt, now, "zh")}`
-                : `read ${formatRelativeAgo(p.observedAt, now, "en")}`
+                  ? "分摊截至刚刚"
+                  : `分摊截至 ${formatRelativeAgo(p.observedAt, now, "zh")}`
+                : `shares as of ${formatRelativeAgo(p.observedAt, now, "en")}`
             }`
           : "";
       // Cycles that began before tracking start only attribute the drop since their baseline reading
