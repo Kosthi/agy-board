@@ -6,12 +6,14 @@ mod protobuf;
 mod quota;
 mod scanner;
 mod sync;
+mod update;
 
 use crate::account::detect_local_active_account;
-use crate::cli::{Cli, Commands, HookAction};
+use crate::cli::{AutoUpdateToggle, Cli, Commands, HookAction};
 use crate::config::{
-    ClientConfig, account_ledger_path, client_config_path, get_or_create_device_id, now_ms,
-    read_json_opt, resolve_home_dir, synced_hashes_path, write_json_atomic,
+    CLIENT_VERSION, ClientConfig, account_ledger_path, client_config_path, get_or_create_device_id,
+    now_ms, read_json_opt, resolve_home_dir, synced_hashes_path, update_state_path,
+    write_json_atomic,
 };
 use crate::hook::{
     inspect_hooks, install_hooks, run_hook_event, uninstall_hooks, wait_for_trailing_sync,
@@ -71,6 +73,7 @@ fn run(cli: Cli, home: &Path) -> Result<(), String> {
             }
             cmd_sync(home, full, refresh_quota, dry_run, bg)
         }
+        Commands::Update { check, auto } => cmd_update(home, check, auto),
         Commands::Hook { action } => cmd_hook(home, action),
         Commands::Invite {
             name,
@@ -106,13 +109,14 @@ fn cmd_join(
         let _ = fs::remove_file(account_ledger_path(home));
     }
 
-    let (prev_extra_scan, prev_extra_gemini, prev_agy_bin) = prev_cfg
+    let (prev_extra_scan, prev_extra_gemini, prev_agy_bin, prev_auto_update) = prev_cfg
         .as_ref()
         .map(|p| {
             (
                 p.extra_scan_dirs.clone(),
                 p.extra_gemini_dirs.clone(),
                 p.agy_bin.clone(),
+                p.auto_update,
             )
         })
         .unwrap_or_default();
@@ -137,6 +141,7 @@ fn cmd_join(
         extra_scan_dirs: prev_extra_scan,
         extra_gemini_dirs: prev_extra_gemini,
         agy_bin: prev_agy_bin,
+        auto_update: prev_auto_update,
     };
     write_json_atomic(&client_config_path(home), &cfg)?;
 
@@ -224,7 +229,12 @@ fn cmd_sync(
         return Ok(());
     }
 
-    match execute_sync(home, &cfg, full, refresh_quota, false) {
+    let result = execute_sync(home, &cfg, full, refresh_quota, false);
+    if bg {
+        // Hook-spawned background syncs also look for a new client release (at most once a day)
+        update::maybe_auto_update(home, &cfg);
+    }
+    match result {
         Ok((bundle, Some(resp))) => {
             if !bg {
                 if resp.paused_by_account_mismatch {
@@ -264,6 +274,77 @@ fn cmd_sync(
     }
 }
 
+fn cmd_update(home: &Path, check: bool, auto: Option<AutoUpdateToggle>) -> Result<(), String> {
+    if let Some(toggle) = auto {
+        let path = client_config_path(home);
+        let mut cfg: ClientConfig = read_json_opt(&path).unwrap_or_default();
+        cfg.auto_update = Some(toggle == AutoUpdateToggle::On);
+        write_json_atomic(&path, &cfg)?;
+        println!(
+            "{}",
+            if toggle == AutoUpdateToggle::On {
+                "✅ 已开启后台自动更新：同步时每天检查一次 GitHub Release"
+            } else {
+                "⏸ 已关闭后台自动更新；仍可随时运行 `agy-board update` 手动更新"
+            }
+        );
+        return Ok(());
+    }
+
+    let install = !check && update::RELEASE_BUILD;
+    if !check && !update::RELEASE_BUILD {
+        println!("ℹ️ 这是本地编译的客户端，不会替换自身；下面只检查 GitHub 上的最新版本。");
+    }
+    match update::run_update(home, install, now_ms())? {
+        update::UpdateOutcome::UpToDate(latest) => {
+            println!("✅ 已是最新版本 {CLIENT_VERSION}（GitHub 最新 v{latest}）")
+        }
+        update::UpdateOutcome::Available(latest) => println!(
+            "⬆️ 有新版本 v{latest}（当前 {CLIENT_VERSION}）{}",
+            if update::RELEASE_BUILD {
+                "：运行 `agy-board update` 安装"
+            } else {
+                ""
+            }
+        ),
+        update::UpdateOutcome::Updated(latest) => {
+            println!("✅ 已从 {CLIENT_VERSION} 更新到 {latest}（已校验 SHA-256）")
+        }
+    }
+    Ok(())
+}
+
+fn describe_update_state(home: &Path, cfg: &ClientConfig, now: i64) -> String {
+    if !update::RELEASE_BUILD {
+        return "本地编译版本，不自动更新".to_string();
+    }
+    let state: update::UpdateState = read_json_opt(&update_state_path(home)).unwrap_or_default();
+    let mut text = if cfg.auto_update == Some(false) {
+        "自动更新：已关闭".to_string()
+    } else {
+        "自动更新：开".to_string()
+    };
+    if state.last_checked_at > 0 {
+        let hours = (now - state.last_checked_at).max(0) / 3_600_000;
+        text.push_str(&format!("（{hours} 小时前检查"));
+        if let Some(latest) = &state.latest_version {
+            text.push_str(&format!("，最新 v{latest}"));
+        }
+        text.push('）');
+        if let Some(latest) = state
+            .latest_version
+            .as_deref()
+            .filter(|v| update::is_newer(v, CLIENT_VERSION))
+        {
+            text.push_str(&format!(" ｜ v{latest} 待安装：运行 `agy-board update`"));
+        }
+    }
+    if let Some(err) = &state.last_error {
+        text.push_str(&format!(" ｜ 上次检查失败：{err}"));
+    }
+    text
+}
+
 fn format_countdown_ms(reset_at_ms: Option<i64>, now: i64) -> String {
     let Some(target) = reset_at_ms.filter(|&t| t > now) else {
         return "未激活/待重置".to_string();
@@ -292,6 +373,10 @@ fn cmd_status(home: &Path, period: &str, local_only: bool) -> Result<(), String>
     let detected = detect_local_active_account(home, cfg.expected_email_hash.as_deref(), now);
 
     println!("=== agy-board 状态总览 ===");
+    println!(
+        "客户端版本   : {CLIENT_VERSION} ｜ {}",
+        describe_update_state(home, &cfg, now)
+    );
     println!(
         "本机活跃账号 : {} (来源: {})",
         detected

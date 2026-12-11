@@ -37,6 +37,9 @@ pub struct ClientConfig {
     pub extra_gemini_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_bin: Option<String>,
+    /// `false` turns off the daily background update check (`agy-board update --auto off`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 /// Ultra-compact (<1KB) local cache read by `PreInvocation` hook in <2ms (zero DB scan, zero network).
@@ -125,6 +128,10 @@ pub fn quota_cache_path(home: &Path) -> PathBuf {
 
 pub fn hook_hint_path(home: &Path) -> PathBuf {
     config_dir(home).join("hook-hint.json")
+}
+
+pub fn update_state_path(home: &Path) -> PathBuf {
+    config_dir(home).join("update-state.json")
 }
 
 pub fn sync_throttle_path(home: &Path) -> PathBuf {

@@ -51,6 +51,15 @@ pub enum Commands {
         #[arg(long, hide = true)]
         trailing_due_ms: Option<i64>,
     },
+    /// 从 GitHub Release 更新客户端（校验 SHA-256 后替换；后台同步每天也会自动检查一次）
+    Update {
+        /// 只检查有没有新版本，不安装
+        #[arg(long)]
+        check: bool,
+        /// 开启或关闭后台自动更新 (on | off)
+        #[arg(long, value_enum)]
+        auto: Option<AutoUpdateToggle>,
+    },
     /// 管理 Antigravity 无阻塞 Hook (`~/.gemini/config/hooks.json`) 与 `statusLine` 串联
     Hook {
         /// 操作类型：on（开启）、off（关闭）、status（查看状态，默认）
@@ -92,6 +101,12 @@ pub enum HookAction {
     On,
     Off,
     Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AutoUpdateToggle {
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
