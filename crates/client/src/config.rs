@@ -224,90 +224,15 @@ pub fn get_or_create_device_id(home: &Path, fallback: Option<&str>) -> String {
             return trimmed.to_string();
         }
     }
-    // A new id comes from this machine and home when the OS gives a machine id, so wiping the config
-    // and joining again here gets the same id back instead of uploading the local history a second
-    // time under a new one. Ids kept above (older random ones included) are never replaced.
-    let id = derived_device_id(home).unwrap_or_else(|| {
-        let seed = format!(
-            "agy-board-device:{}:{}:{}",
-            now_ms(),
-            std::process::id(),
-            home.display()
-        );
-        sha256_hex_bytes(seed.as_bytes())[..16].to_string()
-    });
+    let seed = format!(
+        "agy-board-device:{}:{}:{}",
+        now_ms(),
+        std::process::id(),
+        home.display()
+    );
+    let id = sha256_hex_bytes(seed.as_bytes())[..16].to_string();
     let _ = write_bytes_atomic(&path, format!("{id}\n").as_bytes());
     id
-}
-
-/// SHA-256 over an app-specific prefix, the OS machine id and the home directory: the raw machine id
-/// never leaves the machine, and separate homes (OS users) on one machine get separate ids.
-fn derived_device_id(home: &Path) -> Option<String> {
-    let machine_id = read_machine_id()?;
-    let seed = format!("agy-board-device:v1:{machine_id}:{}", home.display());
-    Some(sha256_hex_bytes(seed.as_bytes())[..16].to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn read_machine_id() -> Option<String> {
-    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-        .iter()
-        .find_map(|p| {
-            let raw = fs::read_to_string(p).ok()?;
-            let id = raw.trim();
-            (!id.is_empty()).then(|| id.to_string())
-        })
-}
-
-#[cfg(target_os = "macos")]
-fn read_machine_id() -> Option<String> {
-    let out = std::process::Command::new("/usr/sbin/ioreg")
-        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output()
-        .ok()?;
-    parse_ioreg_platform_uuid(&String::from_utf8_lossy(&out.stdout))
-}
-
-#[cfg(windows)]
-fn read_machine_id() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    // CREATE_NO_WINDOW (0x08000000) so a background sync never flashes a console window
-    let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-        ])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    parse_reg_machine_guid(&String::from_utf8_lossy(&out.stdout))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn read_machine_id() -> Option<String> {
-    None
-}
-
-/// `"IOPlatformUUID" = "4C4C4544-..."` in `ioreg -rd1 -c IOPlatformExpertDevice` output.
-#[cfg(any(target_os = "macos", test))]
-fn parse_ioreg_platform_uuid(out: &str) -> Option<String> {
-    out.lines()
-        .find(|l| l.contains("\"IOPlatformUUID\""))
-        .and_then(|l| l.split('"').nth(3))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-}
-
-/// `MachineGuid    REG_SZ    3f2a...` in `reg query ... /v MachineGuid` output.
-#[cfg(any(windows, test))]
-fn parse_reg_machine_guid(out: &str) -> Option<String> {
-    out.lines()
-        .find(|l| l.trim_start().starts_with("MachineGuid"))
-        .and_then(|l| l.split_whitespace().nth(2))
-        .map(str::to_string)
 }
 
 /// Parses an ISO-8601 / RFC-3339 timestamp string (e.g. `"2026-12-08T06:54:52Z"`,
@@ -416,60 +341,5 @@ pub fn platform_label() -> &'static str {
         "Linux"
     } else {
         "Other"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn reads_the_machine_id_from_ioreg_and_reg_output() {
-        let ioreg = r#"+-o Mac  <class IOPlatformExpertDevice, id 0x100000200, registered>
-    {
-      "IOPlatformSerialNumber" = "C02XXXXXXXXX"
-      "IOPlatformUUID" = "4C4C4544-0042-3510-8051-B4C04F4D4E32"
-    }"#;
-        assert_eq!(
-            parse_ioreg_platform_uuid(ioreg).as_deref(),
-            Some("4C4C4544-0042-3510-8051-B4C04F4D4E32")
-        );
-        assert_eq!(parse_ioreg_platform_uuid("no uuid here"), None);
-        let reg = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b\r\n";
-        assert_eq!(
-            parse_reg_machine_guid(reg).as_deref(),
-            Some("3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b")
-        );
-        assert_eq!(parse_reg_machine_guid("ERROR: not found"), None);
-    }
-
-    #[test]
-    fn keeps_existing_device_ids_and_gets_the_same_new_one_back_after_a_wipe() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let id_file = config_dir(home).join("device-id");
-        // An id written by an older client stays, and so does one kept only in client.json
-        fs::create_dir_all(config_dir(home)).unwrap();
-        fs::write(&id_file, "legacy0123456789\n").unwrap();
-        assert_eq!(get_or_create_device_id(home, None), "legacy0123456789");
-        fs::remove_file(&id_file).unwrap();
-        assert_eq!(
-            get_or_create_device_id(home, Some("fromclientjson01")),
-            "fromclientjson01"
-        );
-
-        // With nothing kept, a wiped config gets the same id back on this machine and home
-        fs::remove_dir_all(config_dir(home)).unwrap();
-        let first = get_or_create_device_id(home, None);
-        fs::remove_dir_all(config_dir(home)).unwrap();
-        let second = get_or_create_device_id(home, None);
-        if derived_device_id(home).is_some() {
-            assert_eq!(first, second);
-            let other_home = TempDir::new().unwrap();
-            assert_ne!(get_or_create_device_id(other_home.path(), None), first);
-        } else {
-            eprintln!("no machine id on this OS: new ids stay random");
-        }
     }
 }
