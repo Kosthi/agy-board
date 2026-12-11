@@ -3,7 +3,9 @@
 ///   `~/.config/agy-board/hook-hint.json` in `<2ms` for optional gentle low-quota reminders
 ///   and 0-token `/family` snapshot commands. Never blocks or locks accounts.
 /// - `Stop`: checks local throttle lock (default 60s minimum interval); when due, spawns
-///   detached windowless `agy-board sync --bg` and immediately returns `{}`.
+///   detached windowless `agy-board sync --bg` and immediately returns `{}`. Inside the window it
+///   schedules one trailing `sync --bg` for when the window ends, so the last turn's usage is
+///   uploaded within about one interval instead of waiting for the next session.
 /// - `StatusLine`: passively ingests `{ email, plan_tier, quota }` from Antigravity CLI,
 ///   forwards stdin to user's original `statusLine` command if chained, and triggers
 ///   throttled background sync if due.
@@ -24,6 +26,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 pub const HOOK_ENTRY_NAME: &str = "agy-board";
 const DEFAULT_THROTTLE_MS: i64 = 60_000;
@@ -54,6 +57,40 @@ description: 查看和管理 agy-board 家庭组共享额度看板、同步本�
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ThrottleLock {
     last_spawn_ms: i64,
+    /// When the trailing sync scheduled inside the current window will run (None = none pending).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trailing_due_ms: Option<i64>,
+}
+
+/// What a hook event does about background sync, given the throttle lock.
+#[derive(Debug, PartialEq, Eq)]
+enum BgSyncPlan {
+    /// Outside the throttle window: sync now.
+    Now,
+    /// Inside the window: schedule one trailing sync for when it ends.
+    Trailing { due_ms: i64 },
+    /// Inside the window, and its trailing sync is already scheduled.
+    AlreadyScheduled,
+}
+
+fn plan_bg_sync(prev: Option<&ThrottleLock>, now_ms: i64, interval_ms: i64) -> BgSyncPlan {
+    let Some(prev) = prev else {
+        return BgSyncPlan::Now;
+    };
+    if now_ms - prev.last_spawn_ms >= interval_ms {
+        return BgSyncPlan::Now;
+    }
+    let due_ms = prev.last_spawn_ms + interval_ms;
+    match prev.trailing_due_ms {
+        Some(d) if d >= due_ms => BgSyncPlan::AlreadyScheduled,
+        _ => BgSyncPlan::Trailing { due_ms },
+    }
+}
+
+/// A trailing sync is redundant once any sync started at or after its due time: that one already
+/// scanned everything the trailing sync would have sent.
+fn trailing_sync_still_needed(lock: Option<&ThrottleLock>, due_ms: i64) -> bool {
+    lock.is_none_or(|l| l.last_spawn_ms < due_ms)
 }
 
 #[derive(Debug, Clone)]
@@ -252,9 +289,16 @@ pub fn inspect_hooks(home: &Path) -> HookStatusReport {
 }
 
 pub fn spawn_detached_bg_sync(exe_path: &Path, home: &Path) -> bool {
+    spawn_detached_sync(exe_path, home, None)
+}
+
+fn spawn_detached_sync(exe_path: &Path, home: &Path, trailing_due_ms: Option<i64>) -> bool {
     let mut cmd = Command::new(exe_path);
-    cmd.args(["sync", "--bg"])
-        .stdin(Stdio::null())
+    cmd.args(["sync", "--bg"]);
+    if let Some(due_ms) = trailing_due_ms {
+        cmd.arg("--trailing-due-ms").arg(due_ms.to_string());
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env("AGY_BOARD_HOME", home);
@@ -287,19 +331,52 @@ pub fn maybe_trigger_throttled_bg_sync(home: &Path, exe_path: &Path, now_ms: i64
         .unwrap_or(DEFAULT_THROTTLE_MS);
 
     let lock_path = sync_throttle_path(home);
-    if let Some(prev) = read_json_opt::<ThrottleLock>(&lock_path)
-        && now_ms - prev.last_spawn_ms < min_interval_ms
-    {
+    let prev = read_json_opt::<ThrottleLock>(&lock_path);
+    match plan_bg_sync(prev.as_ref(), now_ms, min_interval_ms) {
+        BgSyncPlan::Now => {
+            let _ = write_json_compact_atomic(
+                &lock_path,
+                &ThrottleLock {
+                    last_spawn_ms: now_ms,
+                    trailing_due_ms: None,
+                },
+            );
+            spawn_detached_bg_sync(exe_path, home)
+        }
+        BgSyncPlan::Trailing { due_ms } => {
+            let _ = write_json_compact_atomic(
+                &lock_path,
+                &ThrottleLock {
+                    last_spawn_ms: prev.map_or(now_ms, |p| p.last_spawn_ms),
+                    trailing_due_ms: Some(due_ms),
+                },
+            );
+            spawn_detached_sync(exe_path, home, Some(due_ms))
+        }
+        BgSyncPlan::AlreadyScheduled => false,
+    }
+}
+
+/// Runs in the detached trailing `sync --bg` process: sleeps until the throttle window ends, then
+/// claims the sync (recording it in the lock) unless another sync already started at or after
+/// `due_ms`. Returns whether this process should go on and sync.
+pub fn wait_for_trailing_sync(home: &Path, due_ms: i64) -> bool {
+    let wait_ms = (due_ms - now_ms()).max(0);
+    if wait_ms > 0 {
+        std::thread::sleep(Duration::from_millis(wait_ms as u64));
+    }
+    let lock_path = sync_throttle_path(home);
+    if !trailing_sync_still_needed(read_json_opt::<ThrottleLock>(&lock_path).as_ref(), due_ms) {
         return false;
     }
-
     let _ = write_json_compact_atomic(
         &lock_path,
         &ThrottleLock {
-            last_spawn_ms: now_ms,
+            last_spawn_ms: now_ms(),
+            trailing_due_ms: None,
         },
     );
-    spawn_detached_bg_sync(exe_path, home)
+    true
 }
 
 fn zero_token_markdown_response(markdown: &str) -> serde_json::Value {
@@ -630,4 +707,117 @@ fn run_chained_shell_statusline(command_line: &str, stdin_raw: &str, next_depth:
     }
     let output = child.wait_with_output().ok()?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::config_dir;
+    use tempfile::TempDir;
+
+    const INTERVAL: i64 = 60_000;
+
+    fn lock(last_spawn_ms: i64, trailing_due_ms: Option<i64>) -> ThrottleLock {
+        ThrottleLock {
+            last_spawn_ms,
+            trailing_due_ms,
+        }
+    }
+
+    #[test]
+    fn plans_a_trailing_sync_once_per_throttle_window() {
+        assert_eq!(plan_bg_sync(None, 1_000, INTERVAL), BgSyncPlan::Now);
+        assert_eq!(
+            plan_bg_sync(Some(&lock(0, None)), INTERVAL, INTERVAL),
+            BgSyncPlan::Now
+        );
+        assert_eq!(
+            plan_bg_sync(Some(&lock(0, None)), 10_000, INTERVAL),
+            BgSyncPlan::Trailing { due_ms: INTERVAL }
+        );
+        assert_eq!(
+            plan_bg_sync(Some(&lock(0, Some(INTERVAL))), 20_000, INTERVAL),
+            BgSyncPlan::AlreadyScheduled
+        );
+        // A due time left over from an earlier window does not count for this one
+        assert_eq!(
+            plan_bg_sync(Some(&lock(100_000, Some(INTERVAL))), 110_000, INTERVAL),
+            BgSyncPlan::Trailing {
+                due_ms: 100_000 + INTERVAL
+            }
+        );
+    }
+
+    #[test]
+    fn trailing_sync_is_skipped_once_a_later_sync_started() {
+        let needed = |l: ThrottleLock| trailing_sync_still_needed(Some(&l), INTERVAL);
+        assert!(trailing_sync_still_needed(None, INTERVAL));
+        assert!(needed(lock(0, Some(INTERVAL))));
+        assert!(!needed(lock(INTERVAL, None)));
+        assert!(!needed(lock(INTERVAL + 5_000, None)));
+    }
+
+    fn throttle_lock(home: &Path) -> ThrottleLock {
+        read_json_opt(&sync_throttle_path(home)).expect("throttle lock written")
+    }
+
+    fn lock_state(home: &Path) -> (i64, Option<i64>) {
+        let l = throttle_lock(home);
+        (l.last_spawn_ms, l.trailing_due_ms)
+    }
+
+    #[test]
+    fn hook_events_inside_the_window_leave_one_trailing_sync_that_runs_unless_superseded() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(config_dir(home)).unwrap();
+        let cfg = ClientConfig {
+            url: "https://board.example".into(),
+            token: "agm_test".into(),
+            ..Default::default()
+        };
+        write_json_atomic(&client_config_path(home), &cfg).unwrap();
+        // Nothing is actually spawned: only the lock bookkeeping is under test
+        let exe = home.join("no-such-agy-board");
+        let t0 = now_ms() - 2 * INTERVAL;
+
+        maybe_trigger_throttled_bg_sync(home, &exe, t0);
+        assert_eq!(throttle_lock(home).trailing_due_ms, None);
+        // Second turn 10s later: throttled, so one trailing sync is scheduled for the window's end
+        maybe_trigger_throttled_bg_sync(home, &exe, t0 + 10_000);
+        assert_eq!(lock_state(home), (t0, Some(t0 + INTERVAL)));
+        // Third turn: already scheduled, nothing changes
+        maybe_trigger_throttled_bg_sync(home, &exe, t0 + 20_000);
+        assert_eq!(lock_state(home), (t0, Some(t0 + INTERVAL)));
+
+        // The trailing process wakes after the due time (already past here) and claims the sync
+        assert!(wait_for_trailing_sync(home, t0 + INTERVAL));
+        let l = throttle_lock(home);
+        assert!(l.last_spawn_ms >= t0 + INTERVAL);
+        assert_eq!(l.trailing_due_ms, None);
+        // A second process for the same due time finds it already done
+        assert!(!wait_for_trailing_sync(home, t0 + INTERVAL));
+    }
+
+    #[test]
+    fn trailing_sync_steps_aside_when_a_regular_sync_ran_after_the_window() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(config_dir(home)).unwrap();
+        let cfg = ClientConfig {
+            url: "https://board.example".into(),
+            token: "agm_test".into(),
+            ..Default::default()
+        };
+        write_json_atomic(&client_config_path(home), &cfg).unwrap();
+        let exe = home.join("no-such-agy-board");
+        let t0 = now_ms() - 3 * INTERVAL;
+
+        maybe_trigger_throttled_bg_sync(home, &exe, t0);
+        maybe_trigger_throttled_bg_sync(home, &exe, t0 + 10_000);
+        // Another turn ends after the window, before the trailing process wakes: it syncs normally
+        maybe_trigger_throttled_bg_sync(home, &exe, t0 + INTERVAL + 1_000);
+        assert_eq!(throttle_lock(home).trailing_due_ms, None);
+        assert!(!wait_for_trailing_sync(home, t0 + INTERVAL));
+    }
 }

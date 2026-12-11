@@ -11,6 +11,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sync_request_marks_only_batches_followed_by_more() {
+        let mut req: SyncRequest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "syncMode": "delta",
+            "deviceId": "dev-0001",
+            "client": { "kind": "cli", "version": "0.1.3" },
+            "account": { "emailHash": null, "source": "none", "status": "unknown" },
+            "syncedAt": 0,
+            "lookbackDays": 31,
+            "buckets": []
+        }))
+        .unwrap();
+        // Requests from older clients carry no flag: each one is a whole sync
+        let json = |r: &SyncRequest| serde_json::to_string(r).unwrap();
+        assert!(!req.more_batches);
+        assert!(!json(&req).contains("moreBatches"));
+        req.more_batches = true;
+        assert!(json(&req).contains("\"moreBatches\":true"));
+    }
+
+    #[test]
+    fn shared_pool_status_reads_boards_with_and_without_partial_cycles() {
+        let pool = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "pool": "gemini-weekly", "label": "Gemini Weekly", "family": "gemini", "window": "weekly",
+                "remainingPct": 50.0, "previousPct": null, "dropPct": 10.0, "resetAt": null, "observedAt": 1
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<SharedPoolStatus>(v).unwrap()
+        };
+        // Older workers send neither field
+        let old = pool(serde_json::json!({}));
+        assert!(!old.partial_cycle);
+        assert_eq!(old.baseline_observed_at, None);
+        let partial = pool(serde_json::json!({ "partialCycle": true, "baselineObservedAt": 7 }));
+        assert!(partial.partial_cycle);
+        assert_eq!(partial.baseline_observed_at, Some(7));
+    }
+
+    #[test]
     fn email_hash_and_mask_never_leak_plaintext() {
         let h = hash_email_sha256("  Alice.Family@Gmail.com ").unwrap();
         assert_eq!(h.len(), 64);

@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/crypto.js";
 import { ensureSchema, type Env } from "../src/db.js";
 import { app } from "../src/index.js";
@@ -770,7 +770,8 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
       trackingStartAt: number | null;
       purgedBuckets: number;
     };
-    expect(settingsJson.trackingStartAt).toBe(cutoffMs);
+    // Takes effect from the next full hour, the first bucket the cutoff accepts
+    expect(settingsJson.trackingStartAt).toBe(validHour);
     expect(settingsJson.purgedBuckets).toBe(1);
 
     // 3. Subsequent full sync with pre-cutoff buckets ignores preCutoffHour and accepts curHour
@@ -824,7 +825,7 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
       summary: { totalTokens: number };
       trends: { hourly: Array<{ bucketMs: number; label: string }> };
     };
-    expect(boardJson.trackingStartAt).toBe(cutoffMs);
+    expect(boardJson.trackingStartAt).toBe(validHour);
     expect(boardJson.summary.totalTokens).toBe(126_000);
     const lastPt = boardJson.trends.hourly[boardJson.trends.hourly.length - 1]!;
     const expectedPstHour = `${String(new Date(lastPt.bucketMs - 8 * hourMs).getUTCHours()).padStart(2, "0")}:00`;
@@ -1052,5 +1053,715 @@ describe("agy-board Cloudflare Worker + D1 API", () => {
     expect(mCst.totalTokens).toBe(10_500_000);
     expect(mCst.totalTokens).toBe(cstBar1210.tokens);
     expect(mCst.estUsd).toBe(cstBar1210.estUsd);
+  });
+});
+
+// --- Shared-pool drop attribution scenarios ---
+
+const ADMIN_KEY = "secret_admin_key_123";
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+
+interface TestMember {
+  id: string;
+  token: string;
+  hash: string;
+}
+
+interface PoolShareView {
+  memberName: string;
+  attributedDropPct: number;
+  removed?: boolean;
+}
+
+interface PoolView {
+  pool: string;
+  remainingPct: number | null;
+  consumedPct: number | null;
+  dropPct: number | null;
+  partialCycle: boolean;
+  baselineObservedAt: number | null;
+  observedAt: number | null;
+  reconciliationStatus: string;
+  coveredMembers: number;
+  memberCount: number;
+  impliedTotalPoolUsd: number | null;
+  memberShares: PoolShareView[];
+}
+
+interface BoardView {
+  members: Array<{
+    name: string;
+    personalQuotaUsedPct: number;
+    allocatedPct: number;
+    isCustomQuota: boolean;
+    customQuotaPct: number | null;
+    weeklyPoolDropSharePct: number;
+    weeklyPoolSource: string | null;
+  }>;
+  sharedQuota: {
+    pools: PoolView[];
+    reconciliationStatus: string;
+    coveredMembers: number;
+    memberCount: number;
+    missingMembers: string[];
+    missingDetails: Array<{
+      memberId: string;
+      memberName: string;
+      devices: Array<{ tag: string; platform: string }>;
+      lastSeenAt: number | null;
+    }>;
+  };
+}
+
+async function addMember(env: Env, name: string, email: string): Promise<TestMember> {
+  const res = await app.request(
+    "https://board.example.com/api/admin/members",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN_KEY },
+      body: JSON.stringify({ name, role: "member", email }),
+    },
+    env,
+  );
+  expect(res.status).toBe(200);
+  const j = (await res.json()) as { token: string; member: { id: string; expectedEmailHash: string } };
+  return { id: j.member.id, token: j.token, hash: j.member.expectedEmailHash };
+}
+
+/** Gemini 4 Carbon input-only bucket worth `usd` dollars ($4 per 1M input tokens). */
+function carbonBucket(hourMs: number, usd: number) {
+  return {
+    hourMs,
+    source: "desktop",
+    model: "gemini-4-carbon",
+    inputTokens: Math.round(usd * 250_000),
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    thinkingTokens: 0,
+    steps: 1,
+    estUsd: usd,
+  };
+}
+
+function weeklyQuota(observedAt: number, remainingFraction: number, resetAt: number, source = "agy-usage-cli") {
+  return {
+    source,
+    observedAt,
+    buckets: { "gemini-weekly": { remainingFraction, resetTime: new Date(resetAt).toISOString() } },
+  };
+}
+
+async function syncAs(
+  env: Env,
+  m: TestMember,
+  payload: {
+    subscriptionQuota?: unknown;
+    buckets?: unknown[];
+    deviceId?: string;
+    platform?: string;
+    moreBatches?: boolean;
+    emailHash?: string;
+  },
+): Promise<void> {
+  const res = await app.request(
+    "https://board.example.com/api/sync",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${m.token}` },
+      body: JSON.stringify({
+        schemaVersion: 1,
+        syncMode: "delta",
+        deviceId: payload.deviceId ?? `dev-${m.id}`,
+        client: { kind: "cli", version: "0.1.3", ...(payload.platform ? { platform: payload.platform } : {}) },
+        account: { emailHash: payload.emailHash ?? m.hash, source: "desktop-app-storage", status: "verified" },
+        syncedAt: Date.now(),
+        lookbackDays: 31,
+        ...(payload.subscriptionQuota ? { subscriptionQuota: payload.subscriptionQuota } : {}),
+        ...(payload.moreBatches ? { moreBatches: true } : {}),
+        buckets: payload.buckets ?? [],
+      }),
+    },
+    env,
+  );
+  expect(res.status).toBe(200);
+}
+
+async function boardFor(env: Env, m: TestMember): Promise<BoardView> {
+  const res = await app.request(
+    "https://board.example.com/api/board?period=7d",
+    { headers: { Authorization: `Bearer ${m.token}` } },
+    env,
+  );
+  expect(res.status).toBe(200);
+  return (await res.json()) as BoardView;
+}
+
+function poolOf(board: BoardView, id: string): PoolView {
+  return board.sharedQuota.pools.find((p) => p.pool === id)!;
+}
+
+function shareOf(pool: PoolView, name: string): PoolShareView {
+  return pool.memberShares.find((s) => s.memberName === name)!;
+}
+
+describe("shared-pool drop attribution", () => {
+  it("only attributes usage up to the quota reading", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const now = Date.now();
+    const readAt = now - 3 * HOUR;
+    const readHour = Math.floor(readAt / HOUR) * HOUR;
+
+    // Alice's agy reading says 10% used, all of it her own $1: $0.50 the hour before the reading
+    // plus $0.50 inside the reading's own hour (kept, at most 1h of slack).
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(readAt, 0.9, now + 3 * DAY),
+      buckets: [carbonBucket(readHour - HOUR, 0.5), carbonBucket(readHour, 0.5)],
+    });
+    // Bob (no agy CLI) spends $3 after the reading: not part of that 10% yet.
+    await syncAs(env, bob, { buckets: [carbonBucket(Math.floor(now / HOUR) * HOUR, 3)] });
+
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw.remainingPct).toBe(90);
+    expect(gw.observedAt).toBe(readAt);
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(10);
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+    expect(gw.reconciliationStatus).toBe("reconciled");
+  });
+
+  it("keeps the time of the lowest reading when a newer report of the same cycle reads higher", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const carol = await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const readAt = now - 3 * HOUR;
+    const resetAt = now + 3 * DAY;
+
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(readAt, 0.6, resetAt),
+      buckets: [carbonBucket(Math.floor(readAt / HOUR) * HOUR - HOUR, 4)],
+    });
+    // Carol's newer report still says 70%: a stale view of the same cycle
+    await syncAs(env, carol, { subscriptionQuota: weeklyQuota(now, 0.7, resetAt, "statusline") });
+    await syncAs(env, bob, { buckets: [carbonBucket(Math.floor(now / HOUR) * HOUR, 3)] });
+
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw.remainingPct).toBe(60);
+    expect(gw.observedAt).toBe(readAt);
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(40);
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+  });
+
+  it("keeps a removed member's in-cycle usage in the pool total instead of re-assigning it", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const carol = await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const usedHour = Math.floor(now / HOUR) * HOUR - 2 * HOUR;
+
+    await syncAs(env, carol, { buckets: [carbonBucket(usedHour, 3)] });
+    await syncAs(env, bob, { buckets: [carbonBucket(usedHour, 0.5)] });
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(now, 0.6, now + 3 * DAY),
+      buckets: [carbonBucket(usedHour, 0.5)],
+    });
+
+    const removeRes = await app.request(
+      `https://board.example.com/api/admin/members/${carol.id}`,
+      { method: "DELETE", headers: { "X-Admin-Key": ADMIN_KEY } },
+      env,
+    );
+    expect(removeRes.status).toBe(200);
+
+    const board = await boardFor(env, alice);
+    expect(board.members.map((m) => m.name).sort()).toEqual(["Alice", "Bob"]);
+    const gw = poolOf(board, "gemini-weekly");
+    // Coverage and member counts only consider current members
+    expect(gw.memberCount).toBe(2);
+    expect(gw.coveredMembers).toBe(2);
+    expect(gw.reconciliationStatus).toBe("reconciled");
+    // Carol's $3 of the $4 still explains 30 of the 40 points
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(5);
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(5);
+    expect(shareOf(gw, "Carol")).toMatchObject({ removed: true, attributedDropPct: 30 });
+    expect(shareOf(gw, "Alice").removed).toBeUndefined();
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+    // Allocations cover current members only: 50% each, Alice used 5 of her 50
+    expect(board.members.find((m) => m.name === "Alice")!.personalQuotaUsedPct).toBe(10);
+  });
+
+  it("counts usage once when a removed member is added again and re-uploads it from the same device", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const carol = await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const usedHour = Math.floor(now / HOUR) * HOUR - 2 * HOUR;
+    await syncAs(env, carol, { deviceId: "carol-mac-0001", buckets: [carbonBucket(usedHour, 3)] });
+
+    expect((await adminCall(env, "DELETE", `/api/admin/members/${carol.id}`)).status).toBe(200);
+    // Added again under a new id, her client uploads the same local history from the same device
+    const carolAgain = await addMember(env, "Carol", "carol@gmail.com");
+    await syncAs(env, carolAgain, { deviceId: "carol-mac-0001", buckets: [carbonBucket(usedHour, 3)] });
+    await syncAs(env, alice, {
+      subscriptionQuota: weeklyQuota(now, 0.6, now + 3 * DAY),
+      buckets: [carbonBucket(usedHour, 1)],
+    });
+
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    // $3 + $1 explain the 40 points, with Carol's $3 counted once, under her current membership
+    expect(gw.memberShares.map((s) => [s.memberName, s.attributedDropPct, s.removed ?? false])).toEqual([
+      ["Carol", 30, false],
+      ["Alice", 10, false],
+    ]);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+  });
+});
+
+async function adminCall(env: Env, method: string, path: string, body?: unknown): Promise<Response> {
+  return app.request(
+    `https://board.example.com${path}`,
+    {
+      method,
+      headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN_KEY },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    },
+    env,
+  );
+}
+
+async function errorOf(res: Response): Promise<string> {
+  return ((await res.json()) as { error: string }).error;
+}
+
+describe("member quota allocation", () => {
+  it("rejects pins that leave auto-split members less than 1% each, on add and on edit", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com"); // auto
+    // Out-of-range pins are rejected on add, same as on edit (no silent clamping)
+    expect((await adminCall(env, "POST", "/api/admin/members", { name: "Bob", quotaPct: 120 })).status).toBe(400);
+    expect((await adminCall(env, "POST", "/api/admin/members", { name: "Bob", quotaPct: 0.5 })).status).toBe(400);
+    expect((await adminCall(env, "POST", "/api/admin/members", { name: "Bob", quotaPct: 60 })).status).toBe(200);
+
+    // 60 + 40 pinned would leave auto-split Alice 0%
+    const tooMuch = await adminCall(env, "POST", "/api/admin/members", { name: "Carol", quotaPct: 40 });
+    expect(tooMuch.status).toBe(400);
+    expect(await errorOf(tooMuch)).toContain("最多 99%");
+    const carolRes = await adminCall(env, "POST", "/api/admin/members", { name: "Carol", quotaPct: 39 });
+    expect(carolRes.status).toBe(200);
+    const carolId = ((await carolRes.json()) as { member: { id: string } }).member.id;
+
+    let board = await boardFor(env, alice);
+    const alloc = (name: string) => board.members.find((m) => m.name === name)!;
+    expect(alloc("Alice")).toMatchObject({ allocatedPct: 1, isCustomQuota: false, customQuotaPct: null });
+    expect(alloc("Carol")).toMatchObject({ allocatedPct: 39, isCustomQuota: true, customQuotaPct: 39 });
+
+    // Raising a pin into Alice's last 1% is rejected; pinning Alice herself to that 1% is fine
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${carolId}`, { quotaPct: 40 })).status).toBe(400);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${alice.id}`, { quotaPct: 1 })).status).toBe(200);
+
+    // Pins now fill 100%: a new auto-split member would get nothing
+    const dave = await adminCall(env, "POST", "/api/admin/members", { name: "Dave" });
+    expect(dave.status).toBe(400);
+    expect(await errorOf(dave)).toContain("1 名自动均分成员");
+    // Switching a pin back to auto always fits
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${carolId}`, { quotaPct: null })).status).toBe(200);
+    board = await boardFor(env, alice);
+    expect(alloc("Carol")).toMatchObject({ allocatedPct: 39, isCustomQuota: false });
+  });
+
+  it("shows the saved pin of an over-allocated board and lets the admin shrink it step by step", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    // Saved before totals were validated: 60 + 60
+    await env.DB.prepare("UPDATE members SET quota_pct = 60").run();
+
+    let board = await boardFor(env, alice);
+    const alloc = (name: string) => board.members.find((m) => m.name === name)!;
+    expect(alloc("Alice")).toMatchObject({ allocatedPct: 50, isCustomQuota: true, customQuotaPct: 60 });
+
+    // Growing the overflow is rejected; edits that shrink it or leave the pin alone go through
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${alice.id}`, { quotaPct: 70 })).status).toBe(400);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${alice.id}`, { quotaPct: 55 })).status).toBe(200);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${bob.id}`, { name: "Bobby", quotaPct: 60 })).status).toBe(200);
+    expect((await adminCall(env, "PATCH", `/api/admin/members/${bob.id}`, { quotaPct: 45 })).status).toBe(200);
+
+    board = await boardFor(env, alice);
+    expect(alloc("Alice")).toMatchObject({ allocatedPct: 55, customQuotaPct: 55 });
+    expect(alloc("Bobby")).toMatchObject({ allocatedPct: 45, customQuotaPct: 45 });
+  });
+});
+
+describe("personal weekly pool source", () => {
+  it("names the weekly pool each member's estimate comes from", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    await addMember(env, "Carol", "carol@gmail.com");
+    const now = Date.now();
+    const usedHour = Math.floor(now / HOUR) * HOUR - 2 * HOUR;
+    const opusBucket = { ...carbonBucket(usedHour, 1), model: "claude-opus-5-5" };
+
+    await syncAs(env, bob, { buckets: [opusBucket] });
+    await syncAs(env, alice, {
+      subscriptionQuota: {
+        source: "agy-usage-cli",
+        observedAt: now,
+        buckets: {
+          "gemini-weekly": { remainingFraction: 0.9, resetTime: new Date(now + 3 * DAY).toISOString() },
+          "3p-weekly": { remainingFraction: 0.7, resetTime: new Date(now + 5 * DAY).toISOString() },
+        },
+      },
+      buckets: [carbonBucket(usedHour, 1)],
+    });
+
+    const board = await boardFor(env, alice);
+    const m = (name: string) => board.members.find((x) => x.name === name)!;
+    expect(m("Alice")).toMatchObject({ weeklyPoolSource: "gemini-weekly", weeklyPoolDropSharePct: 10 });
+    expect(m("Bob")).toMatchObject({ weeklyPoolSource: "3p-weekly", weeklyPoolDropSharePct: 30 });
+    expect(m("Carol")).toMatchObject({ weeklyPoolSource: null, weeklyPoolDropSharePct: 0 });
+  });
+});
+
+describe("cycles that began before trackingStartAt", () => {
+  it("rounds a mid-hour tracking start up to the hour its first accepted bucket starts", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const now = Date.now();
+    const thisHour = Math.floor(now / HOUR) * HOUR;
+    const startHour = thisHour - 24 * HOUR;
+    const res = await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: startHour + 30 * 60_000 });
+    expect(((await res.json()) as { trackingStartAt: number }).trackingStartAt).toBe(startHour + HOUR);
+
+    // The cycle began at :40, after the raw start but inside the hour whose bucket is rejected
+    const weeklyReset = new Date(startHour + 40 * 60_000 + 7 * DAY).toISOString();
+    const weekly = (observedAt: number, remainingFraction: number) => ({
+      source: "agy-usage-cli",
+      observedAt,
+      buckets: { "gemini-weekly": { remainingFraction, resetTime: weeklyReset } },
+    });
+    const firstReadAt = thisHour - 20 * HOUR;
+    await syncAs(env, alice, {
+      subscriptionQuota: weekly(firstReadAt, 0.8),
+      buckets: [carbonBucket(startHour, 2)], // rejected: its hour starts before the effective start
+    });
+    await syncAs(env, bob, {
+      subscriptionQuota: weekly(now, 0.7),
+      buckets: [carbonBucket(thisHour - 2 * HOUR, 1)],
+    });
+
+    const gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    // Only the drop since the first reading after the (rounded) start is Bob's
+    expect(gw).toMatchObject({ consumedPct: 30, dropPct: 10, partialCycle: true, baselineObservedAt: firstReadAt });
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(10);
+  });
+
+  it("attributes only the drop since the first reading after trackingStartAt, against usage from that reading on", async () => {
+    const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+    const alice = await addMember(env, "Alice", "alice@gmail.com");
+    const bob = await addMember(env, "Bob", "bob@gmail.com");
+    const now = Date.now();
+    const thisHour = Math.floor(now / HOUR) * HOUR;
+    // Tracking began a day ago, inside a weekly cycle that started 4 days ago
+    const trackingStartAt = thisHour - 24 * HOUR;
+    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt })).status).toBe(200);
+    const weeklyReset = new Date(now + 3 * DAY).toISOString();
+    const weekly = (observedAt: number, remainingFraction: number) => ({
+      source: "agy-usage-cli",
+      observedAt,
+      buckets: { "gemini-weekly": { remainingFraction, resetTime: weeklyReset } },
+    });
+    const firstReadAt = now - 6 * HOUR;
+
+    // Alice used $2 after tracking began but before the first reading; that drop is part of the baseline
+    await syncAs(env, alice, {
+      subscriptionQuota: weekly(firstReadAt, 0.6),
+      buckets: [carbonBucket(trackingStartAt + HOUR, 2)],
+    });
+    let gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({
+      consumedPct: 40,
+      dropPct: 0,
+      partialCycle: true,
+      baselineObservedAt: firstReadAt,
+      reconciliationStatus: "idle",
+    });
+
+    // Bob then used $1; the weekly pool fell 60% -> 50%. The 5h window began after tracking start: full cycle.
+    const bobReadAt = thisHour - 30 * 60_000;
+    await syncAs(env, bob, {
+      subscriptionQuota: {
+        ...weekly(bobReadAt, 0.5),
+        buckets: {
+          "gemini-weekly": { remainingFraction: 0.5, resetTime: weeklyReset },
+          "gemini-5h": { remainingFraction: 0.8, resetTime: new Date(bobReadAt + 4 * HOUR).toISOString() },
+        },
+      },
+      buckets: [carbonBucket(Math.floor(bobReadAt / HOUR) * HOUR, 1)],
+    });
+    let board = await boardFor(env, alice);
+    gw = poolOf(board, "gemini-weekly");
+    expect(gw).toMatchObject({ consumedPct: 50, dropPct: 10, partialCycle: true, reconciliationStatus: "reconciled" });
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(10);
+    expect(shareOf(gw, "Alice").attributedDropPct).toBe(0);
+    expect(gw.impliedTotalPoolUsd).toBeCloseTo(10, 2);
+    const g5 = poolOf(board, "gemini-5h");
+    expect(g5).toMatchObject({ consumedPct: 20, dropPct: 20, partialCycle: false, baselineObservedAt: null });
+    expect(shareOf(g5, "Bob").attributedDropPct).toBe(20);
+
+    // Saving other settings leaves the cycle alone
+    expect((await adminCall(env, "POST", "/api/admin/settings", { boardTitle: "Family" })).status).toBe(200);
+    expect(shareOf(poolOf(await boardFor(env, alice), "gemini-weekly"), "Bob").attributedDropPct).toBe(10);
+
+    // Start moved past the baseline but not past Bob's reading: the board awaits a reading until the next
+    // write, which makes Bob's reading (still the pool's lowest) the baseline
+    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: thisHour - HOUR })).status).toBe(200);
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: null, reconciliationStatus: "idle" });
+    await syncAs(env, bob, { subscriptionQuota: weekly(Date.now(), 0.5) });
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: bobReadAt, reconciliationStatus: "idle" });
+    expect(shareOf(gw, "Bob").attributedDropPct).toBe(0);
+
+    // Start moved past every reading (to this hour; starts take effect on full hours): nothing is
+    // attributed until the next reading, which becomes the baseline even when the pool has not moved
+    // (equal readings keep the earlier time, which here predates the start)
+    expect((await adminCall(env, "POST", "/api/admin/settings", { trackingStartAt: thisHour })).status).toBe(200);
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ dropPct: 0, partialCycle: true, baselineObservedAt: null });
+    const sameReadAt = Date.now();
+    await syncAs(env, bob, { subscriptionQuota: weekly(sameReadAt, 0.5) });
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ consumedPct: 50, dropPct: 0, partialCycle: true, baselineObservedAt: sameReadAt });
+    // The pool then drops: all of that drop is since the baseline
+    await syncAs(env, alice, { subscriptionQuota: weekly(Date.now(), 0.45) });
+    gw = poolOf(await boardFor(env, alice), "gemini-weekly");
+    expect(gw).toMatchObject({ consumedPct: 55, dropPct: 5, partialCycle: true, baselineObservedAt: sameReadAt });
+  });
+});
+
+describe("per-device sync coverage", () => {
+  const MIN = 60_000;
+  const otherAccount = "f".repeat(64);
+
+  it("waits for each device a member used recently, counting one only after a sync that leaves none of its usage off the board", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0 - 8 * DAY);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      // A laptop Alice stopped using 8 days ago
+      await syncAs(env, alice, { deviceId: "alice-old-e5f6", platform: "Linux" });
+
+      // Her Mac and Windows machines both last synced before Bob's reading
+      vi.setSystemTime(t0);
+      await syncAs(env, alice, { deviceId: "alice-mac-a1b2", platform: "macOS" });
+      vi.setSystemTime(t0 + MIN);
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows" });
+      vi.setSystemTime(t0 + 10 * MIN);
+      await syncAs(env, bob, {
+        subscriptionQuota: weeklyQuota(t0 + 10 * MIN, 0.9, t0 + 3 * DAY),
+        buckets: [carbonBucket(t0, 1)],
+      });
+      let sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ reconciliationStatus: "pending_sync", coveredMembers: 1, memberCount: 2 });
+      expect(sq.missingDetails).toEqual([
+        {
+          memberId: alice.id,
+          memberName: "Alice",
+          devices: [
+            { tag: "#c3d4", platform: "Windows" },
+            { tag: "#a1b2", platform: "macOS" },
+          ],
+          lastSeenAt: t0 + MIN,
+        },
+      ]);
+
+      // The Mac syncs: only the Windows machine is still awaited
+      vi.setSystemTime(t0 + 11 * MIN);
+      await syncAs(env, alice, { deviceId: "alice-mac-a1b2", platform: "macOS" });
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq.missingDetails).toEqual([
+        {
+          memberId: alice.id,
+          memberName: "Alice",
+          devices: [{ tag: "#c3d4", platform: "Windows" }],
+          lastSeenAt: t0 + MIN,
+        },
+      ]);
+
+      // Windows sends the first part of a split sync, then syncs logged into another account with usage
+      // the board drops: neither counts
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", moreBatches: true });
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq.missingMembers).toEqual(["Alice"]);
+      // A sync that does not count still shows the device as active
+      expect(sq.missingDetails[0]?.lastSeenAt).toBe(t0 + 11 * MIN);
+      await syncAs(env, alice, {
+        deviceId: "alice-win-c3d4",
+        platform: "Windows",
+        emailHash: otherAccount,
+        buckets: [carbonBucket(t0, 2)],
+      });
+      expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
+
+      // Still logged into the other account, with nothing left to upload: the client reports a mismatch
+      // only then, so Windows counts. Everyone is synced, and the retired laptop is not awaited
+      await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", emailHash: otherAccount });
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ reconciliationStatus: "reconciled", coveredMembers: 2, missingMembers: [] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still waits for a member whose devices all went quiet, and for one who never synced", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0 - 8 * DAY);
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      const dave = await addMember(env, "Dave", "dave@gmail.com");
+      await syncAs(env, dave, { deviceId: "dave-old-0001", platform: "Linux" });
+      vi.setSystemTime(t0);
+      const carol = await addMember(env, "Carol", "carol@gmail.com");
+      await syncAs(env, bob, {
+        subscriptionQuota: weeklyQuota(t0, 0.9, t0 + 3 * DAY),
+        buckets: [carbonBucket(t0 - HOUR, 1)],
+      });
+      let sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ reconciliationStatus: "pending_sync", coveredMembers: 1, memberCount: 3 });
+      expect(sq.missingDetails).toEqual([
+        { memberId: dave.id, memberName: "Dave", devices: [], lastSeenAt: t0 - 8 * DAY },
+        { memberId: carol.id, memberName: "Carol", devices: [], lastSeenAt: null },
+      ]);
+
+      // Dave syncs from a new machine: his old one now counts as retired
+      vi.setSystemTime(t0 + MIN);
+      await syncAs(env, dave, { deviceId: "dave-new-0002", platform: "macOS" });
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq).toMatchObject({ coveredMembers: 2, missingMembers: ["Carol"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts a device only from the reading time on, with reading times capped at their arrival", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      await syncAs(env, alice, {});
+      // Alice's next turn starts right after her sync and already shows in Bob's reading 30 s later
+      vi.setSystemTime(t0 + 30_000);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 30_000, 0.9, t0 + 3 * DAY) });
+      expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
+
+      // Bob's clock runs 3 minutes ahead: his reading time is capped at its arrival, so his own sync
+      // covers it, while Alice's sync a minute earlier does not
+      vi.setSystemTime(t0 + MIN);
+      await syncAs(env, alice, {});
+      vi.setSystemTime(t0 + 2 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 5 * MIN, 0.85, t0 + 3 * DAY) });
+      const board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly").observedAt).toBe(t0 + 2 * MIN);
+      expect(board.sharedQuota).toMatchObject({ coveredMembers: 1, missingMembers: ["Alice"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the reading time when a later reading shows the same value, and moves it on a 0.1 drop", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      const resetAt = t0 + 3 * DAY;
+      vi.setSystemTime(t0);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      await syncAs(env, alice, { subscriptionQuota: weeklyQuota(t0, 0.9, resetAt), buckets: [carbonBucket(t0, 1)] });
+      vi.setSystemTime(t0 + 5 * MIN);
+      await syncAs(env, bob, {});
+      expect((await boardFor(env, bob)).sharedQuota.reconciliationStatus).toBe("reconciled");
+
+      // Bob's next sync reads the pool again. He used none of it, so it still shows 90%: Alice has not
+      // synced since, but none of her usage can be missing from the 10% drop.
+      vi.setSystemTime(t0 + 20 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 20 * MIN, 0.9, resetAt) });
+      let board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly").observedAt).toBe(t0);
+      // The board still reports when the latest reading arrived
+      expect(board.sharedQuota).toMatchObject({ reconciliationStatus: "reconciled", observedAt: t0 + 20 * MIN });
+
+      // 90.0 -> 89.9 is a new value (|90 - 89.9| computes to just under 0.1): everyone must sync after it
+      vi.setSystemTime(t0 + 30 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weeklyQuota(t0 + 30 * MIN, 0.899, resetAt) });
+      board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly")).toMatchObject({ remainingPct: 89.9, observedAt: t0 + 30 * MIN });
+      expect(board.sharedQuota).toMatchObject({ reconciliationStatus: "pending_sync", missingMembers: ["Alice"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sums up from the weekly pool read last when both weekly pools wait for syncs", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env: Env = { DB: createMemoryD1(), ADMIN_KEY, BOARD_TITLE: "t" };
+      const t0 = Math.floor(Date.now() / HOUR) * HOUR;
+      vi.setSystemTime(t0);
+      const alice = await addMember(env, "Alice", "alice@gmail.com");
+      const bob = await addMember(env, "Bob", "bob@gmail.com");
+      await addMember(env, "Carol", "carol@gmail.com");
+      const weekly = (gemini: number | null, claude: number) => ({
+        source: "agy-usage-cli",
+        observedAt: Date.now(),
+        buckets: {
+          ...(gemini !== null
+            ? { "gemini-weekly": { remainingFraction: gemini, resetTime: new Date(t0 + 3 * DAY).toISOString() } }
+            : {}),
+          "3p-weekly": { remainingFraction: claude, resetTime: new Date(t0 + 5 * DAY).toISOString() },
+        },
+      });
+      await syncAs(env, bob, {
+        subscriptionQuota: weekly(0.9, 0.9),
+        buckets: [carbonBucket(t0, 1), { ...carbonBucket(t0, 1), model: "claude-opus-5-5" }],
+      });
+      vi.setSystemTime(t0 + 5 * MIN);
+      await syncAs(env, alice, {});
+      // A later report without the Gemini pool: Gemini keeps its t0 reading, which Alice's sync covers,
+      // while the newer Claude reading still waits for her
+      vi.setSystemTime(t0 + 10 * MIN);
+      await syncAs(env, bob, { subscriptionQuota: weekly(null, 0.85) });
+
+      const board = await boardFor(env, bob);
+      expect(poolOf(board, "gemini-weekly")).toMatchObject({
+        observedAt: t0,
+        reconciliationStatus: "pending_sync",
+        coveredMembers: 2,
+      });
+      expect(poolOf(board, "3p-weekly")).toMatchObject({
+        observedAt: t0 + 10 * MIN,
+        reconciliationStatus: "pending_sync",
+        coveredMembers: 1,
+      });
+      expect(board.sharedQuota).toMatchObject({ coveredMembers: 1, missingMembers: ["Alice", "Carol"] });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

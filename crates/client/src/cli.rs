@@ -47,6 +47,9 @@ pub enum Commands {
         /// 后台静默模式（供 Stop Hook 无窗口派生使用）
         #[arg(long, hide = true)]
         bg: bool,
+        /// 尾缘补发：等到这个时间（毫秒时间戳）节流窗口结束后再同步，期间已有别的同步就跳过（供 Hook 派生使用）
+        #[arg(long, hide = true)]
+        trailing_due_ms: Option<i64>,
     },
     /// 管理 Antigravity 无阻塞 Hook (`~/.gemini/config/hooks.json`) 与 `statusLine` 串联
     Hook {

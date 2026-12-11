@@ -13,7 +13,9 @@ use crate::config::{
     ClientConfig, account_ledger_path, client_config_path, get_or_create_device_id, now_ms,
     read_json_opt, resolve_home_dir, synced_hashes_path, write_json_atomic,
 };
-use crate::hook::{inspect_hooks, install_hooks, run_hook_event, uninstall_hooks};
+use crate::hook::{
+    inspect_hooks, install_hooks, run_hook_event, uninstall_hooks, wait_for_trailing_sync,
+};
 use crate::quota::{AgyProbeOutcome, probe_agy_usage_cli, read_cached_quota_for_sync};
 use crate::sync::{
     build_sync_bundle, create_member_invite, execute_sync, fetch_board_summary,
@@ -59,7 +61,16 @@ fn run(cli: Cli, home: &Path) -> Result<(), String> {
             refresh_quota,
             dry_run,
             bg,
-        } => cmd_sync(home, full, refresh_quota, dry_run, bg),
+            trailing_due_ms,
+        } => {
+            // Trailing sync scheduled by a throttled hook: wait out the window, skip if another sync ran
+            if let Some(due_ms) = trailing_due_ms
+                && !wait_for_trailing_sync(home, due_ms)
+            {
+                return Ok(());
+            }
+            cmd_sync(home, full, refresh_quota, dry_run, bg)
+        }
         Commands::Hook { action } => cmd_hook(home, action),
         Commands::Invite {
             name,
@@ -381,11 +392,22 @@ fn cmd_status(home: &Path, period: &str, local_only: bool) -> Result<(), String>
         );
         for p in &board.shared_quota.pools {
             if let Some(pct) = p.remaining_pct {
-                let drop_info = p
-                    .drop_pct
-                    .filter(|&d| d > 0.0)
-                    .map(|d| format!(" · 本周期掉点 -{d:.1}%"))
-                    .unwrap_or_default();
+                let used = 100.0 - pct;
+                let drop_info = if p.partial_cycle && used > 0.1 {
+                    // Began before tracking start: only the drop since the first reading after it is attributed
+                    match (p.baseline_observed_at, p.drop_pct.unwrap_or(0.0)) {
+                        (None, _) => format!(" · 本周期已用 {used:.1}%，待起算后读数"),
+                        (Some(_), d) if d > 0.0 => {
+                            format!(" · 本周期已用 {used:.1}%，起算后掉点 -{d:.1}%")
+                        }
+                        (Some(_), _) => format!(" · 本周期已用 {used:.1}%，起算后未掉点"),
+                    }
+                } else {
+                    p.drop_pct
+                        .filter(|&d| d > 0.0)
+                        .map(|d| format!(" · 本周期掉点 -{d:.1}%"))
+                        .unwrap_or_default()
+                };
                 println!(
                     "  {:<18} [{}] {:>5.1}% 剩余 ({}){}",
                     p.label,

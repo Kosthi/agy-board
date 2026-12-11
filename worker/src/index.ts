@@ -43,7 +43,9 @@ import {
   refreshDynamicPricing,
 } from "./pricing.js";
 import {
+  describeAllocationOverflow,
   HOUR_MS,
+  measureAllocationOverflow,
   parseIncomingSubscriptionQuota,
   upsertMemberQuotaAndCycles,
 } from "./quota.js";
@@ -525,31 +527,31 @@ app.post("/api/sync", async (c) => {
   if (rawBuckets.length > 1000) {
     return c.json({ ok: false, error: "单批次最多允许上报 1000 个小时桶" }, 400);
   }
+  // Whether this sync leaves none of the device's usage off the board. The client splits a large sync
+  // and marks all but the last request with `moreBatches: true`. A mismatched sync's buckets are
+  // dropped, but the client reports a mismatch only when it has no family usage left to upload, so a
+  // mismatched sync without buckets still counts.
+  const coversDevice =
+    body.moreBatches !== true && (!pausedByAccountMismatch || rawBuckets.length === 0);
 
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
       `UPDATE members
        SET last_seen_at = ?,
-           last_coverage_at = CASE WHEN ? = 0 THEN ? ELSE last_coverage_at END,
            last_client_version = COALESCE(?, last_client_version),
            last_account_status = ?
        WHERE id = ?`,
-    ).bind(
-      now,
-      pausedByAccountMismatch ? 1 : 0,
-      now,
-      clientVersion,
-      accountStatus,
-      member.id,
-    ),
+    ).bind(now, clientVersion, accountStatus, member.id),
+    // last_coverage_at: when the device last finished a sync that covers its usage (NULL = never)
     c.env.DB.prepare(
-      `INSERT INTO member_devices (member_id, device_id, platform, client_version, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO member_devices (member_id, device_id, platform, client_version, first_seen_at, last_seen_at, last_coverage_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (member_id, device_id) DO UPDATE SET
          platform = COALESCE(excluded.platform, member_devices.platform),
          client_version = COALESCE(excluded.client_version, member_devices.client_version),
-         last_seen_at = excluded.last_seen_at`,
-    ).bind(member.id, deviceId, platform, clientVersion, now, now),
+         last_seen_at = excluded.last_seen_at,
+         last_coverage_at = COALESCE(excluded.last_coverage_at, member_devices.last_coverage_at)`,
+    ).bind(member.id, deviceId, platform, clientVersion, now, now, coversDevice ? now : null),
   ];
 
   let acceptedBuckets = 0;
@@ -626,7 +628,7 @@ app.post("/api/sync", async (c) => {
   if (!pausedByAccountMismatch && body.subscriptionQuota) {
     const parsedQuota = parseIncomingSubscriptionQuota(body.subscriptionQuota, now);
     if (parsedQuota) {
-      await upsertMemberQuotaAndCycles(c.env.DB, member.id, parsedQuota, now);
+      await upsertMemberQuotaAndCycles(c.env.DB, member.id, parsedQuota, now, trackingStartAt);
       quotaUpdated = true;
     }
   }
@@ -731,14 +733,27 @@ app.post("/api/admin/members", async (c) => {
   }
 
   const role = body.role === "admin" ? "admin" : "member";
-  const rawQuotaPct =
-    body.quotaPct !== undefined && body.quotaPct !== null && body.quotaPct !== ""
-      ? Number(body.quotaPct)
-      : NaN;
-  const quotaPct =
-    Number.isFinite(rawQuotaPct) && rawQuotaPct > 0
-      ? Math.round(Math.min(100, Math.max(1, rawQuotaPct)) * 10) / 10
-      : null;
+  // Same rule as PATCH: blank/0 = auto split, anything else must be 1–100 (no silent clamping)
+  let quotaPct: number | null = null;
+  if (body.quotaPct !== undefined && body.quotaPct !== null && body.quotaPct !== "" && body.quotaPct !== 0 && body.quotaPct !== "0") {
+    const parsed = Number(body.quotaPct);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100) {
+      return c.json({ ok: false, error: "配额比例需在 1% ~ 100% 之间，或留空自动均分" }, 400);
+    }
+    quotaPct = Math.round(parsed * 10) / 10;
+  }
+
+  // Adding a member never frees share: the new plan (existing pins + this one) must already fit
+  const existingQuotaRows = await c.env.DB.prepare("SELECT quota_pct FROM members WHERE active = 1").all<{
+    quota_pct: number | null;
+  }>();
+  const overflow = measureAllocationOverflow([
+    ...(existingQuotaRows.results ?? []).map((r) => r.quota_pct),
+    quotaPct,
+  ]);
+  if (overflow.excessPct > 0) {
+    return c.json({ ok: false, error: describeAllocationOverflow(overflow) }, 400);
+  }
 
   let expectedEmailHash = normalizeSha256Hex(body.expectedEmailHash);
   let emailHint =
@@ -947,6 +962,25 @@ app.patch("/api/admin/members/:id", async (c) => {
         return c.json({ ok: false, error: "配额比例需在 1% ~ 100% 之间，或留空恢复自动均分" }, 400);
       }
       nextQuotaPct = Math.round(parsed * 10) / 10;
+    }
+  }
+
+  if (nextQuotaPct !== member.quota_pct) {
+    const quotaRows =
+      (
+        await c.env.DB.prepare("SELECT id, quota_pct FROM members WHERE active = 1").all<{
+          id: string;
+          quota_pct: number | null;
+        }>()
+      ).results ?? [];
+    const before = measureAllocationOverflow(quotaRows.map((r) => r.quota_pct));
+    const after = measureAllocationOverflow(
+      quotaRows.map((r) => (r.id === id ? nextQuotaPct : r.quota_pct)),
+    );
+    // Reject changes that create or grow an over-allocation. Boards saved before totals were validated
+    // may already be over: edits that don't make it worse are allowed, so they can be fixed one member at a time.
+    if (after.excessPct > before.excessPct) {
+      return c.json({ ok: false, error: describeAllocationOverflow(after) }, 400);
     }
   }
 

@@ -3,6 +3,7 @@ import {
   getBoardTitle,
   getTrackingStartAt,
   type Env,
+  type MemberDeviceRow,
   type MemberQuotaSnapshotRow,
   type MemberRow,
   type QuotaPoolCycleRow,
@@ -20,6 +21,7 @@ import {
 } from "./pricing.js";
 import {
   buildSharedQuotaOverview,
+  deviceLabel,
   HOUR_MS,
   resolveMemberAllocations,
   round1,
@@ -32,15 +34,6 @@ const ONLINE_THRESHOLD_MS = 15 * 60_000;
 
 export type BoardPeriod = "today" | "7d" | "30d";
 export type SourceFilter = "all" | "desktop" | "cli";
-
-export interface MemberDeviceRow {
-  member_id: string;
-  device_id: string;
-  platform: string | null;
-  client_version: string | null;
-  first_seen_at: number;
-  last_seen_at: number;
-}
 
 export interface TrendMemberSlice {
   memberId: string;
@@ -108,7 +101,11 @@ export interface BoardMemberSummary {
   sharePct: number;
   allocatedPct: number;
   isCustomQuota: boolean;
+  /** The admin's pinned value as saved; differs from allocatedPct when over-allocated pins were scaled down. */
+  customQuotaPct: number | null;
   weeklyPoolDropSharePct: number;
+  /** Which weekly pool weeklyPoolDropSharePct comes from (the larger share); null when both are 0. */
+  weeklyPoolSource: "gemini-weekly" | "3p-weekly" | null;
   personalQuotaUsedPct: number;
   topModel: { label: string; sharePct: number } | null;
   devices: MemberDeviceSummary[];
@@ -246,9 +243,12 @@ export async function buildBoardPayload(params: {
   const lookbackStart =
     trackingStartAt !== null ? Math.max(rawLookbackStart, trackingStartAt) : rawLookbackStart;
 
-  const [membersRes, bucketsRes, snapsRes, cyclesRes, devicesRes] = await Promise.all([
+  const [membersRes, removedMembersRes, bucketsRes, snapsRes, cyclesRes, devicesRes] = await Promise.all([
     db
       .prepare("SELECT * FROM members WHERE active = 1 ORDER BY created_at ASC")
+      .all<MemberRow>(),
+    db
+      .prepare("SELECT * FROM members WHERE active = 0 ORDER BY created_at ASC")
       .all<MemberRow>(),
     db
       .prepare("SELECT * FROM usage_buckets WHERE bucket_hour_ms >= ?")
@@ -264,6 +264,7 @@ export async function buildBoardPayload(params: {
   ]);
 
   const members = membersRes.results ?? [];
+  const removedMembers = removedMembersRes.results ?? [];
   const allBucketsUnfiltered = bucketsRes.results ?? [];
   const snapshots = snapsRes.results ?? [];
   const cycles = cyclesRes.results ?? [];
@@ -272,10 +273,13 @@ export async function buildBoardPayload(params: {
   // Shared quota consensus always uses full family usage across both surfaces
   const sharedQuota = buildSharedQuotaOverview({
     members,
+    removedMembers,
     snapshots,
     cycles,
     buckets: allBucketsUnfiltered,
+    devices: deviceRows,
     dynamicRates,
+    trackingStartAt,
     now,
   });
 
@@ -296,10 +300,8 @@ export async function buildBoardPayload(params: {
   for (const d of deviceRows) {
     if (!activeMemberIds.has(d.member_id)) continue;
     const list = devicesByMember.get(d.member_id) ?? [];
-    const cleanId = String(d.device_id || "").trim();
     list.push({
-      tag: cleanId ? `#${cleanId.slice(-4)}` : "#dev",
-      platform: d.platform || "Desktop",
+      ...deviceLabel(d),
       clientVersion: d.client_version || "0.1.1",
       lastSeenAt: Number(d.last_seen_at) || 0,
     });
@@ -490,6 +492,8 @@ export async function buildBoardPayload(params: {
     const gwAttr = gwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
     const tpwAttr = tpwPool?.memberShares.find((s) => s.memberId === m.id)?.attributedDropPct ?? 0;
     const weeklyPoolDropSharePct = round1(Math.max(gwAttr, tpwAttr));
+    const weeklyPoolSource: BoardMemberSummary["weeklyPoolSource"] =
+      gwAttr <= 0 && tpwAttr <= 0 ? null : tpwAttr > gwAttr ? "3p-weekly" : "gemini-weekly";
     // How much of their personal allocated share of the weekly pool has been consumed:
     // e.g. if member used 5% of total weekly pool and their allocated limit is 25%, personalQuotaUsedPct = 20.0%
     const personalQuotaUsedPct = sharedQuota.configured
@@ -534,7 +538,9 @@ export async function buildBoardPayload(params: {
       sharePct: round1(ratio * 100),
       allocatedPct: alloc.quotaPct,
       isCustomQuota: alloc.isCustom,
+      customQuotaPct: alloc.isCustom ? Number(m.quota_pct) : null,
       weeklyPoolDropSharePct,
+      weeklyPoolSource,
       personalQuotaUsedPct,
       topModel,
       devices: devicesByMember.get(m.id) ?? [],

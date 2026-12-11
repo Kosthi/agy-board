@@ -7,6 +7,7 @@ import type {
   BoardPeriod,
   CreateMemberResponse,
   GuideOsTab,
+  MissingSyncMember,
   SharedPoolStatus,
   SortField,
   SourceFilter,
@@ -96,6 +97,82 @@ function formatResetClockHint(resetAt: number | null, includeDate: boolean): str
   return `${mo}/${da} ${hh}:${mm}`;
 }
 
+/** A member who synced this recently is probably mid-session and will sync again soon. */
+const RECENTLY_ACTIVE_MS = 30 * 60_000;
+
+/**
+ * Who the sync check still waits for, grouped by what is likely going on: active recently (a sync
+ * should follow soon), quiet for a while (if they have not used it since, none of their usage is
+ * missing), and never synced.
+ */
+function describePendingSync(missing: MissingSyncMember[], now: number, zh: boolean): string {
+  const lang = zh ? "zh" : "en";
+  const name = (d: MissingSyncMember, withAge: boolean) => {
+    const notes = [
+      d.devices.map((x) => `${x.platform} ${x.tag}`).join(zh ? "、" : ", "),
+      withAge ? formatRelativeAgo(d.lastSeenAt, now, lang) : "",
+    ].filter(Boolean);
+    if (notes.length === 0) return d.memberName;
+    return zh ? `${d.memberName}（${notes.join(" · ")}）` : `${d.memberName} (${notes.join(" · ")})`;
+  };
+  const names = (ds: MissingSyncMember[], withAge: boolean) => {
+    const shown = ds.slice(0, 3).map((d) => name(d, withAge)).join(zh ? "、" : ", ");
+    return ds.length > 3 ? (zh ? `${shown} 等 ${ds.length} 人` : `${shown} +${ds.length - 3}`) : shown;
+  };
+  // Chinese text keeps a space after a Latin name, but none after a full-width bracket
+  const gap = (s: string) => (s.endsWith("）") ? "" : " ");
+  const recent = missing.filter((d) => d.lastSeenAt !== null && now - d.lastSeenAt < RECENTLY_ACTIVE_MS);
+  const quiet = missing.filter((d) => d.lastSeenAt !== null && now - d.lastSeenAt >= RECENTLY_ACTIVE_MS);
+  const never = missing.filter((d) => d.lastSeenAt === null);
+  const parts: string[] = [];
+  if (recent.length > 0) {
+    const s = names(recent, false);
+    parts.push(zh ? `${s}${gap(s)}刚活跃过，等待同步` : `Waiting for ${s}, active recently`);
+  }
+  if (quiet.length > 0) {
+    const s = names(quiet, true);
+    parts.push(
+      zh
+        ? `${s}${gap(s)}有一段时间没同步，如果之后没再用，就没有漏掉的用量`
+        : `${s} not synced for a while — if unused since, none of their usage is missing`,
+    );
+  }
+  if (never.length > 0) {
+    const s = names(never, false);
+    parts.push(zh ? `${s}${gap(s)}还没同步过` : `${s} never synced`);
+  }
+  if (parts.length === 0) return zh ? "等待成员同步" : "Waiting for members to sync";
+  // Names keep their own case: only the "Waiting for" group starts with a fixed word
+  return parts.join(zh ? "；" : "; ");
+}
+
+/** "Gemini 周" / "Claude 5h" style pool name for inline notes. */
+function poolShortLabel(p: SharedPoolStatus, zh: boolean): string {
+  return `${p.family === "gemini" ? "Gemini" : "Claude"} ${p.window === "5h" ? "5h" : zh ? "周" : "Wk"}`;
+}
+
+/** A pin saved over the allowed total is shown scaled down; the admin should still see the value they set. */
+function isScaledPin(m: BoardMemberSummary): boolean {
+  return m.isCustomQuota && m.customQuotaPct !== null && Math.abs(m.customQuotaPct - m.allocatedPct) >= 0.05;
+}
+
+/** "限额 25% (指定)" / "限额 50%（指定 60%，已缩放）" / "限额 33.3%" for the member table. */
+function formatCapLabel(m: BoardMemberSummary, zh: boolean): string {
+  const cap = `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}%`;
+  if (!m.isCustomQuota) return cap;
+  if (isScaledPin(m)) {
+    const pinned = Number((m.customQuotaPct ?? 0).toFixed(1));
+    return `${cap}${zh ? `（指定 ${pinned}%，已缩放）` : ` (pinned ${pinned}%, scaled)`}`;
+  }
+  return `${cap}${zh ? " (指定)" : " (pin)"}`;
+}
+
+/** Which weekly pool a member's estimate comes from: "Gemini 周" / "Claude 周" (empty when both are 0). */
+function weeklySourceLabel(m: BoardMemberSummary, zh: boolean): string {
+  if (!m.weeklyPoolSource) return "";
+  return `${m.weeklyPoolSource === "3p-weekly" ? "Claude" : "Gemini"} ${zh ? "周" : "Wk"}`;
+}
+
 export function formatRelativeAgo(ts: number | null, now: number, lang: LangMode): string {
   if (!ts) return lang === "en" ? "never" : "从未同步";
   const sec = Math.max(0, Math.floor((now - ts) / 1000));
@@ -125,8 +202,19 @@ function renderQuotaMiniCell(
   const tone = quotaTone(pct);
   const pctStr = pct !== null ? `${Math.round(pct)}%` : "—";
   const widthPct = pct !== null ? Math.max(2, Math.min(100, pct)) : 0;
+  const dropHint = pool?.partialCycle && (pool.consumedPct ?? 0) > 0.1
+    ? ` (本周期已用 ${(pool.consumedPct ?? 0).toFixed(1)}%，${
+        pool.baselineObservedAt === null
+          ? "待起算后读数"
+          : pool.dropPct
+            ? `起算后掉点 -${pool.dropPct.toFixed(1)}%`
+            : "起算后未掉点"
+      })`
+    : pool?.dropPct
+      ? ` (周期掉点 -${pool.dropPct.toFixed(1)}%)`
+      : "";
   return `
-    <div class="mq-cell" title="${escapeHtml(pool?.label || prefix)} · ${pct !== null ? `${pct.toFixed(1)}%` : "未采集"}${pool?.dropPct ? ` (周期掉点 -${pool.dropPct.toFixed(1)}%)` : ""}">
+    <div class="mq-cell" title="${escapeHtml(pool?.label || prefix)} · ${pct !== null ? `${pct.toFixed(1)}%` : "未采集"}${dropHint}">
       <div class="mq-cell-top">
         <span>${escapeHtml(prefix)}${cd ? ` ${escapeHtml(cd)}` : ""}</span>
         <span class="mq-pct ${tone}">${pctStr}</span>
@@ -243,9 +331,33 @@ function renderExpandedMemberDetail(
       const sh = p.memberShares.find((s) => s.memberId === m.id);
       const uPct = sh?.usageSharePct ?? 0;
       const dPct = sh?.attributedDropPct ?? 0;
-      const capHint = p.impliedTotalPoolUsd
-        ? ` · 100%≈${formatUsd(p.impliedTotalPoolUsd)}`
-        : "";
+      // Shares only count usage up to the first reading of the pool's current value; later usage waits
+      // until the pool drops again. Only shown with an attributable drop: a partial cycle without one may
+      // have its current value first read before its baseline.
+      const readHint =
+        p.observedAt && (p.dropPct ?? 0) > 0
+          ? ` · ${
+              zh
+                ? now - p.observedAt < 60_000
+                  ? "分摊截至刚刚"
+                  : `分摊截至 ${formatRelativeAgo(p.observedAt, now, "zh")}`
+                : `shares as of ${formatRelativeAgo(p.observedAt, now, "en")}`
+            }`
+          : "";
+      // Cycles that began before tracking start only attribute the drop since their baseline reading
+      const baselineHint =
+        p.partialCycle && (p.consumedPct ?? 0) > 0.1
+          ? ` · ${
+              p.baselineObservedAt !== null
+                ? zh
+                  ? `自 ${formatResetClockHint(p.baselineObservedAt, true)} 读数起分摊`
+                  : `attributed since ${formatResetClockHint(p.baselineObservedAt, true)} reading`
+                : zh
+                  ? "待起算后首次读数"
+                  : "awaiting first reading since tracking start"
+            }`
+          : "";
+      const capHint = `${p.impliedTotalPoolUsd ? ` · 100%≈${formatUsd(p.impliedTotalPoolUsd)}` : ""}${readHint}${baselineHint}`;
       return `
         <div style="margin-bottom:4px">
           <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px">
@@ -447,9 +559,11 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
       .map((m) => {
         const confirming = state.pendingConfirmKey === `member:${m.id}`;
         const editing = state.editingMemberId === m.id;
-        const quotaBadge = m.isCustomQuota
-          ? `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}% (${zh ? "指定" : "pinned"})`
-          : `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}% (${zh ? "均分" : "auto"})`;
+        const quotaBadge = !m.isCustomQuota
+          ? `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}% (${zh ? "均分" : "auto"})`
+          : isScaledPin(m)
+            ? `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}% (${zh ? `指定 ${Number((m.customQuotaPct ?? 0).toFixed(1))}%，超额已按比例缩放` : `pinned ${Number((m.customQuotaPct ?? 0).toFixed(1))}%, over total so scaled down`})`
+            : `${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}% (${zh ? "指定" : "pinned"})`;
         return `
           <div style="padding:9px 11px;border:1px solid ${editing ? "var(--primary)" : "var(--hairline)"};border-radius:8px;background:var(--canvas-soft);margin-bottom:7px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
@@ -475,7 +589,7 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
                 ? `<form class="form-grid" data-edit-member-id="${escapeHtml(m.id)}" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--hairline)">
                      <div class="field">
                        <label>${zh ? "约定周限额比例 %（留空则自动均分剩余份额）" : "Allocated Weekly Share % (blank = auto equal)"}</label>
-                       <input type="number" name="quotaPct" min="1" max="100" step="0.5" value="${m.isCustomQuota ? escapeHtml(String(Number(m.allocatedPct.toFixed(1)))) : ""}" placeholder="${zh ? "留空 = 自动均分" : "Blank = auto equal"}" />
+                       <input type="number" name="quotaPct" min="1" max="100" step="0.1" value="${m.isCustomQuota && m.customQuotaPct !== null ? escapeHtml(String(Number(m.customQuotaPct.toFixed(1)))) : ""}" placeholder="${zh ? "留空 = 自动均分" : "Blank = auto equal"}" />
                      </div>
                      <div class="field">
                        <label>${zh ? "成员昵称" : "Member Name"}</label>
@@ -536,7 +650,7 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
         </div>
         <div class="field">
           <label>${zh ? "约定周限额比例 %（留空自动均分）" : "Allocated Weekly Share % (blank = auto equal)"}</label>
-          <input type="number" name="quotaPct" min="1" max="100" step="0.5" placeholder="${zh ? "例如：25" : "e.g. 25"}" />
+          <input type="number" name="quotaPct" min="1" max="100" step="0.1" placeholder="${zh ? "例如：25" : "e.g. 25"}" />
         </div>
         <div class="field">
           <label>${zh ? "顺便开通网页登录用户名（可选）" : "Web Username (optional)"}</label>
@@ -632,8 +746,8 @@ function renderManageModal(state: UiState, board: BoardPayload): string {
           <div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.45">
             ${
               zh
-                ? "起始整点早于该时间的历史会话桶将自动拒收与隐藏，防止新设备或旧家庭组 31 天历史记录混入。留空则不限制。"
-                : "Hourly buckets starting before this time are rejected and hidden, preventing pre-group 31d history from polluting stats. Leave empty for no cutoff."
+                ? "起始整点早于该时间的历史会话桶将自动拒收与隐藏，防止新设备或旧家庭组 31 天历史记录混入。用量按整点分桶，非整点时间从下一个整点开始统计。留空则不限制。"
+                : "Hourly buckets starting before this time are rejected and hidden, preventing pre-group 31d history from polluting stats. Usage is bucketed by hour, so a mid-hour time takes effect from the next full hour. Leave empty for no cutoff."
             }
           </div>
         </div>
@@ -900,14 +1014,59 @@ export function renderApp(state: UiState): string {
     board.sharedQuota.observedAt && now - board.sharedQuota.observedAt > 2 * 3_600_000,
   );
 
+  // Upcoming resets of one window across both families. Gemini and Claude pools run separate cycles:
+  // label each one, and collapse to a single unlabeled entry only when both reset together.
+  const windowResets = (gem: typeof g5, third: typeof g5): Array<{ label: string; at: number }> => {
+    const live = [
+      { label: "Gemini", at: gem?.resetAt ?? 0 },
+      { label: "Claude", at: third?.resetAt ?? 0 },
+    ].filter((r) => r.at > now);
+    if (live.length === 2 && Math.abs(live[0]!.at - live[1]!.at) < 60_000) {
+      return [{ label: "", at: Math.min(live[0]!.at, live[1]!.at) }];
+    }
+    return live;
+  };
+  const withLabel = (label: string, text: string) => (label ? `${label} ${text}` : text);
+
   // Active reset window hint string for KPI Card 2 header
   const resetHints: string[] = [];
-  if (g5?.resetAt && g5.resetAt > now) {
-    resetHints.push(`5h ${formatShortCd(g5.resetAt, now)} (${formatResetClockHint(g5.resetAt, false)})`);
+  for (const r of windowResets(g5, tp5)) {
+    resetHints.push(withLabel(r.label, `5h ${formatShortCd(r.at, now)} (${formatResetClockHint(r.at, false)})`));
   }
-  if (gw?.resetAt && gw.resetAt > now) {
-    resetHints.push(`${zh ? "周" : "Wk"} ${formatShortCd(gw.resetAt, now)} (${formatResetClockHint(gw.resetAt, true)})`);
+  for (const r of windowResets(gw, tpw)) {
+    resetHints.push(
+      withLabel(r.label, `${zh ? "周" : "Wk"} ${formatShortCd(r.at, now)} (${formatResetClockHint(r.at, true)})`),
+    );
   }
+  const weeklyResets = windowResets(gw, tpw);
+  const weeklyResetCaption =
+    weeklyResets.length > 0
+      ? ` · 周额度 ${weeklyResets.map((r) => withLabel(r.label, formatShortCd(r.at, now))).join("、")} 后自动重置`
+      : "";
+
+  // Both weekly pools' used share for KPI Card 1 footer (they are separate pools with separate readings)
+  const weeklyUsedParts = [
+    { label: "Gemini", p: gw },
+    { label: "Claude", p: tpw },
+  ].filter((x) => x.p?.consumedPct !== null && x.p?.consumedPct !== undefined);
+  const weeklyUsedText =
+    weeklyUsedParts.length === 0
+      ? zh
+        ? "周池暂无读数"
+        : "No weekly reading"
+      : `${zh ? "周池已用" : "Wk used"} ${weeklyUsedParts
+          .map((x) => {
+            const used = `${x.label} ${(x.p?.consumedPct ?? 0).toFixed(1)}%`;
+            if (!x.p?.partialCycle || (x.p.consumedPct ?? 0) <= 0.1) return used;
+            // Cycle began before tracking start: say how much of it can be attributed, which is
+            // unknown until the first reading since the start
+            if (x.p.baselineObservedAt === null) {
+              return zh ? `${used}（待起算后读数）` : `${used} (awaiting reading since tracking start)`;
+            }
+            const since = (x.p.dropPct ?? 0).toFixed(1);
+            return zh ? `${used}（起算后 ${since}%）` : `${used} (${since}% since tracking start)`;
+          })
+          .join(" · ")}`;
 
   // Overall quota & reconciliation status for KPI Card 3 ("是不是都统计到位了")
   const sq = board.sharedQuota;
@@ -929,16 +1088,41 @@ export function renderApp(state: UiState): string {
       ? "官方周限额已有消耗，但未收到同模型池本地会话（请检查漏装客户端的设备）"
       : "Official pool dropped with 0 reported tokens; check for unsynced devices";
   } else if (sq.reconciliationStatus === "pending_sync") {
-    const missingNames = sq.missingMembers.slice(0, 2).join("、");
     statusBadge = `<span class="ntag ntag-warn">${zh ? `⏳ 待核对 (${sq.coveredMembers}/${sq.memberCount} 已对齐)` : `Pending (${sq.coveredMembers}/${sq.memberCount})`}</span>`;
-    reconciliationSub = zh
-      ? `等待 ${missingNames || "离线成员"} 同步至额度采样点后完成 100% 核对`
-      : `Waiting for ${missingNames || "members"} to sync up to quota timestamp`;
+    reconciliationSub = describePendingSync(sq.missingDetails, now, zh);
   } else if (sq.reconciliationStatus === "idle") {
-    statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 满额未消耗 (100%)" : "✓ Full (100%)"}</span>`;
-    reconciliationSub = zh
-      ? `本轮官方周限额尚未掉点（在线 ${board.summary.onlineCount}/${board.summary.memberCount}）`
-      : "0% official pool drop in current cycle";
+    // In a cycle that began before tracking start, "idle" means no drop since then, not a full pool
+    const evalUiPools = [gw, tpw].some((p) => p?.remainingPct !== null && p?.remainingPct !== undefined)
+      ? [gw, tpw]
+      : [g5, tp5];
+    const partialPools = evalUiPools.filter(
+      (p): p is SharedPoolStatus => Boolean(p?.partialCycle && (p.consumedPct ?? 0) > 0.1),
+    );
+    if (partialPools.length > 0) {
+      // Name every such pool: each has its own used share, and some may still await a first reading.
+      // What is left out is everything used before the first reading after the start, not only before the start.
+      const used = partialPools.map((p) => `${poolShortLabel(p, zh)} ${(p.consumedPct ?? 0).toFixed(1)}%`);
+      const awaiting = partialPools.filter((p) => p.baselineObservedAt === null).map((p) => poolShortLabel(p, zh));
+      // Until a pool has its first reading after the start, nothing is known about its drop since then
+      statusBadge =
+        awaiting.length > 0
+          ? `<span class="ntag ntag-gray">${zh ? "⏳ 待起算后读数" : "Awaiting reading since tracking start"}</span>`
+          : `<span class="ntag ntag-good">${zh ? "✓ 起算后未消耗" : "✓ No drop since tracking start"}</span>`;
+      reconciliationSub = zh
+        ? `本周期始于统计起算之前，起算后首次读数前已用的 ${used.join("、")} 不参与分摊${
+            awaiting.length > 0 ? `；${awaiting.join("、")} 还在等这次读数` : ""
+          }`
+        : `Cycle began before tracking start; ${used.join(", ")} used before the first reading after it ${
+            used.length > 1 ? "are" : "is"
+          } not attributed${
+            awaiting.length > 0 ? `; ${awaiting.join(", ")} ${awaiting.length > 1 ? "are" : "is"} still awaiting that reading` : ""
+          }`;
+    } else {
+      statusBadge = `<span class="ntag ntag-good">${zh ? "✓ 满额未消耗 (100%)" : "✓ Full (100%)"}</span>`;
+      reconciliationSub = zh
+        ? `本轮官方周限额尚未掉点（在线 ${board.summary.onlineCount}/${board.summary.memberCount}）`
+        : "0% official pool drop in current cycle";
+    }
   } else {
     statusBadge = `<span class="ntag ntag-good">${zh ? `✓ 全员统计到位 (${sq.coveredMembers}/${sq.memberCount})` : `✓ Reconciled (${sq.coveredMembers}/${sq.memberCount})`}</span>`;
     reconciliationSub = activeImpliedPool?.impliedTotalPoolUsd
@@ -967,6 +1151,41 @@ export function renderApp(state: UiState): string {
           )
           .join("")
       : `<div class="ribbon-seg" style="width:100%;background:var(--surface-strong)"></div>`;
+
+  // Removed members' in-cycle usage still explains part of each pool's drop: show where it went,
+  // otherwise current members' shares visibly fall short of the pool's used percentage.
+  // Keyed by member id: names are not unique, two removed "Carol"s must not merge.
+  const removedShares = new Map<string, { name: string; parts: string[] }>();
+  for (const p of board.sharedQuota.pools) {
+    for (const sh of p.memberShares) {
+      if (!sh.removed || sh.attributedDropPct <= 0) continue;
+      const poolLabel = poolShortLabel(p, zh);
+      const entry = removedShares.get(sh.memberId) ?? { name: sh.memberName, parts: [] };
+      entry.parts.push(`${poolLabel} ${sh.attributedDropPct.toFixed(1)}%`);
+      removedShares.set(sh.memberId, entry);
+    }
+  }
+  const removedSharesNote =
+    removedShares.size > 0
+      ? `<div class="mono" style="font-size:11px;color:var(--muted);padding:8px 14px 10px">${escapeHtml(
+          zh
+            ? `已移除成员本周期的用量仍计入分摊：${[...removedShares.values()].map((r) => `${r.name}（${r.parts.join("、")}）`).join("；")}`
+            : `Removed members' usage this cycle still counts: ${[...removedShares.values()].map((r) => `${r.name} (${r.parts.join(", ")})`).join("; ")}`,
+        )}</div>`
+      : "";
+  // Weekly estimates are only as fresh as the oldest reading behind a weekly pool that has a drop
+  const weeklyReadTimes = sq.configured
+    ? [gw, tpw].flatMap((p) => (p?.observedAt && (p.dropPct ?? 0) > 0 ? [p.observedAt] : []))
+    : [];
+  const weeklyReadAt = weeklyReadTimes.length > 0 ? Math.min(...weeklyReadTimes) : null;
+  const weeklyReadHint =
+    weeklyReadAt === null
+      ? ""
+      : zh
+        ? now - weeklyReadAt < 60_000
+          ? " · 周池估算截至刚刚读数"
+          : ` · 周池估算截至 ${formatRelativeAgo(weeklyReadAt, now, "zh")}的读数`
+        : ` · Wk estimates as of reading ${formatRelativeAgo(weeklyReadAt, now, "en")}`;
 
   const ribbonLegend =
     activeShareMembers.length > 0
@@ -1060,17 +1279,17 @@ export function renderApp(state: UiState): string {
                         </div>
                       </td>
                       <td>
-                        <div class="meter-box" title="${zh ? `个人限额进度 ${m.personalQuotaUsedPct.toFixed(1)}%（占总周池 ${m.weeklyPoolDropSharePct.toFixed(1)}% / 限额 ${Number(m.allocatedPct.toFixed(1))}%）` : `Personal quota progress ${m.personalQuotaUsedPct.toFixed(1)}% (${m.weeklyPoolDropSharePct.toFixed(1)}% / ${Number(m.allocatedPct.toFixed(1))}%)`}">
+                        <div class="meter-box" title="${zh ? `个人限额进度 ${m.personalQuotaUsedPct.toFixed(1)}%（占${weeklySourceLabel(m, true) ? ` ${weeklySourceLabel(m, true)}池 ` : "周池 "}${m.weeklyPoolDropSharePct.toFixed(1)}% / 限额 ${Number(m.allocatedPct.toFixed(1))}%）` : `Personal quota progress ${m.personalQuotaUsedPct.toFixed(1)}% (${weeklySourceLabel(m, false) ? `${weeklySourceLabel(m, false)} pool ` : ""}${m.weeklyPoolDropSharePct.toFixed(1)}% / ${Number(m.allocatedPct.toFixed(1))}%)`}">
                           <div class="meter-top">
                             <span class="mono" style="font-weight:600">${
                               sq.configured
-                                ? `${zh ? "估算" : "Est."} ${m.weeklyPoolDropSharePct.toFixed(1)}%`
+                                ? `${zh ? "估算" : "Est."}${weeklySourceLabel(m, zh) ? ` ${weeklySourceLabel(m, zh)}` : ""} ${m.weeklyPoolDropSharePct.toFixed(1)}%`
                                 : `${zh ? "占比" : "Share"} ${m.sharePct.toFixed(1)}%`
                             }</span>
                             ${
                               board.viewer.scope === "admin"
-                                ? `<button type="button" data-action="jump-edit-member" data-id="${escapeHtml(m.id)}" title="${zh ? "点击调整该成员配额比例" : "Click to edit member quota"}" style="background:none;border:0;padding:0;color:var(--muted);font-size:11px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:2px">${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}%${m.isCustomQuota ? (zh ? " (指定)" : " (pin)") : ""} ✎</button>`
-                                : `<span style="color:var(--muted);font-size:11px">${zh ? "限额" : "Cap"} ${Number(m.allocatedPct.toFixed(1))}%${m.isCustomQuota ? (zh ? " (指定)" : " (pin)") : ""}</span>`
+                                ? `<button type="button" data-action="jump-edit-member" data-id="${escapeHtml(m.id)}" title="${zh ? "点击调整该成员配额比例" : "Click to edit member quota"}" style="background:none;border:0;padding:0;color:var(--muted);font-size:11px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:2px">${escapeHtml(formatCapLabel(m, zh))} ✎</button>`
+                                : `<span style="color:var(--muted);font-size:11px">${escapeHtml(formatCapLabel(m, zh))}</span>`
                             }
                           </div>
                           <div class="meter-track">
@@ -1085,7 +1304,7 @@ export function renderApp(state: UiState): string {
                       </td>
                       <td class="r">
                         <div class="spend-cell">${m.sharePct.toFixed(1)}%</div>
-                        ${sq.configured ? `<div class="sub-cell mono">${zh ? "占周池" : "Wk pool"} ${m.weeklyPoolDropSharePct.toFixed(1)}%</div>` : ""}
+                        ${sq.configured ? `<div class="sub-cell mono">${weeklySourceLabel(m, zh) ? (zh ? `占 ${weeklySourceLabel(m, true)}池` : `${weeklySourceLabel(m, false)} pool`) : zh ? "占周池" : "Wk pool"} ${m.weeklyPoolDropSharePct.toFixed(1)}%</div>` : ""}
                         <div class="sub-cell mono">${zh ? "参考" : "Est."} ${formatUsd(m.estUsd)}</div>
                       </td>
                       <td class="r">
@@ -1257,9 +1476,7 @@ export function renderApp(state: UiState): string {
                     ? zh
                       ? "缓存偏旧 · 待后台刷新"
                       : "Stale · awaiting sync"
-                    : zh
-                      ? `总周池已用 ${(gw?.consumedPct ?? 0).toFixed(1)}%`
-                      : `Wk used ${(gw?.consumedPct ?? 0).toFixed(1)}%`
+                    : weeklyUsedText
               }</span>
             </div>
           </div>
@@ -1298,7 +1515,7 @@ export function renderApp(state: UiState): string {
             <div class="panel-head">
               <div class="panel-title-wrap">
                 <h2 class="panel-h2">${zh ? "成员配额与已上报用量" : "Member Quota & Reported Usage"}</h2>
-                <span class="panel-caption">${zh ? `上限 ${s.maxMembers} 人${gw?.resetAt && gw.resetAt > now ? ` · 周额度 ${formatShortCd(gw.resetAt, now)} 后自动重置` : ""}（历史用量单调保留）· 点击成员展开` : `Max ${s.maxMembers} seats · monotonic history preserved · click row to expand`}</span>
+                <span class="panel-caption">${zh ? `上限 ${s.maxMembers} 人${weeklyResetCaption}（历史用量单调保留）${weeklyReadHint} · 点击成员展开` : `Max ${s.maxMembers} seats · monotonic history preserved${weeklyReadHint} · click row to expand`}</span>
               </div>
             </div>
             <div class="ribbon-strip">
@@ -1309,6 +1526,7 @@ export function renderApp(state: UiState): string {
               </div>
             </div>
             ${memberTableContent}
+            ${removedSharesNote}
           </div>
 
           <div class="telemetry-col">

@@ -1,4 +1,5 @@
 import type {
+  MemberDeviceRow,
   MemberQuotaSnapshotRow,
   MemberRow,
   QuotaPoolCycleRow,
@@ -103,6 +104,8 @@ export interface SharedPoolMemberShare {
   estUsd: number;
   usageSharePct: number;
   attributedDropPct: number;
+  /** Member was removed from the board; their in-cycle usage still counts toward the pool total. */
+  removed?: boolean;
 }
 
 export interface SharedPoolStatus {
@@ -111,9 +114,18 @@ export interface SharedPoolStatus {
   family: ModelFamily;
   window: "5h" | "weekly";
   remainingPct: number | null;
+  /** 100 - remainingPct: everything used this cycle. */
   consumedPct: number | null;
   previousPct: number | null;
+  /** The attributable drop: equals consumedPct, except in a partial cycle (baseline reading - remainingPct). */
   dropPct: number | null;
+  /**
+   * The cycle began before trackingStartAt, so usage before that was never received: only the drop
+   * since the first reading at/after trackingStartAt (baselineObservedAt) is attributed.
+   */
+  partialCycle: boolean;
+  /** Partial cycles: when the baseline reading was taken (null until one at/after trackingStartAt arrives). */
+  baselineObservedAt: number | null;
   resetAt: number | null;
   observedAt: number | null;
   cycleTokens: number;
@@ -121,6 +133,7 @@ export interface SharedPoolStatus {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   reconciliationStatus: PoolReconciliationStatus;
   usdPerPct: number | null;
   impliedTotalPoolUsd: number | null;
@@ -139,8 +152,32 @@ export interface SharedQuotaOverview {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   pools: SharedPoolStatus[];
 }
+
+/** How the board names a device: "#" + the last 4 characters of its id, and its platform. */
+export interface DeviceLabel {
+  tag: string;
+  platform: string;
+}
+
+export interface MissingSyncMember {
+  memberId: string;
+  memberName: string;
+  /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
+  devices: DeviceLabel[];
+  /** When those devices last reached the board; null = never synced. */
+  lastSeenAt: number | null;
+}
+
+export function deviceLabel(d: Pick<MemberDeviceRow, "device_id" | "platform">): DeviceLabel {
+  const cleanId = String(d.device_id || "").trim();
+  return { tag: cleanId ? `#${cleanId.slice(-4)}` : "#dev", platform: d.platform || "Desktop" };
+}
+
+/** A device that has not synced for this long is taken as retired and no longer awaited. */
+const DEVICE_RETIRED_AFTER_MS = 7 * 24 * 3_600_000;
 
 export function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -158,6 +195,29 @@ export function sameResetWindow(a: number | null | undefined, b: number | null |
   if (!a && !b) return true;
   if (!a || !b) return false;
   return Math.abs(a - b) <= RESET_TOLERANCE_MS;
+}
+
+interface TimedReading {
+  pct: number;
+  observedAt: number;
+}
+
+/**
+ * Readings are rounded to 0.1 pt: two within half of that are the same value. (Comparing with `> 0.1`
+ * would make a 0.1 step equal or not depending on floating-point error.)
+ */
+const SAME_PCT_EPS = 0.05;
+
+/**
+ * Picks the lower of two readings from the same cycle and keeps the time that reading was taken,
+ * so attribution never counts usage that happened after the value it explains.
+ * The same value keeps the earlier time: usage up to then already explains it. Every sync reports all
+ * pools at its own probe time, so taking the later time would let a sync that never touched this pool
+ * make every other device look behind.
+ */
+function pickLowerReading(a: TimedReading, b: TimedReading): TimedReading {
+  if (Math.abs(a.pct - b.pct) >= SAME_PCT_EPS) return a.pct < b.pct ? a : b;
+  return { pct: Math.min(a.pct, b.pct), observedAt: Math.min(a.observedAt, b.observedAt) };
 }
 
 function normalizePlanTier(raw: unknown): string {
@@ -229,10 +289,12 @@ export function parseIncomingSubscriptionQuota(
     return null;
   }
 
+  // Capped at arrival: a reporter whose clock runs ahead must not set a reading time its own sync
+  // cannot reach, since a device counts as synced only from the reading time on.
   const rawObs = Number(root.observedAt ?? now);
   const observedAt =
     Number.isFinite(rawObs) && rawObs > QUOTA_EPOCH_SENTINEL_MS
-      ? Math.min(Math.round(rawObs), now + 5 * 60_000)
+      ? Math.min(Math.round(rawObs), now)
       : now;
 
   return {
@@ -303,20 +365,22 @@ export function reconcilePoolConsensus(
     const sameCycle = activeFuture.filter((c) => sameResetWindow(c.rawReset, newest.rawReset));
     const filtered = rejectPeerOutliers(sameCycle);
     filtered.sort((a, b) => {
-      if (Math.abs(a.effPct - b.effPct) > 0.1) return a.effPct - b.effPct;
-      return b.observedAt - a.observedAt;
+      if (Math.abs(a.effPct - b.effPct) >= SAME_PCT_EPS) return a.effPct - b.effPct;
+      return a.observedAt - b.observedAt;
     });
     const winner = filtered[0]!;
     return {
       remainingPct: winner.effPct,
       resetAt: winner.rawReset,
-      observedAt: Math.max(winner.observedAt, newest.observedAt),
+      // When this value was first read (ties prefer the earliest), not the newest report overall:
+      // a newer report of the same or a higher value must not pull later usage into its attribution.
+      observedAt: winner.observedAt,
     };
   }
 
   const filtered = rejectPeerOutliers(annotated);
   filtered.sort((a, b) => {
-    if (Math.abs(b.observedAt - a.observedAt) <= 15 * 60_000 && Math.abs(a.effPct - b.effPct) > 0.1) {
+    if (Math.abs(b.observedAt - a.observedAt) <= 15 * 60_000 && Math.abs(a.effPct - b.effPct) >= SAME_PCT_EPS) {
       return a.effPct - b.effPct;
     }
     return b.observedAt - a.observedAt || a.effPct - b.effPct;
@@ -350,6 +414,7 @@ export async function upsertMemberQuotaAndCycles(
   memberId: string,
   parsed: ParsedQuotaSnapshot,
   now: number,
+  trackingStartAt: number | null,
 ): Promise<void> {
   await db
     .prepare(
@@ -432,34 +497,74 @@ export async function upsertMemberQuotaAndCycles(
       (sameResetWindow(prev.reset_at, consensus.resetAt) ||
         (!prev.reset_at && prev.remaining_pct >= 99.5 && consensus.resetAt !== null));
 
-    let startPct = 100;
     let remainingPct = consensus.remainingPct;
     let previousPct: number | null = null;
     let startedAt = consensus.observedAt;
     let resetAt = consensus.resetAt;
+    let observedAt = consensus.observedAt;
+    // Baseline reading: a new cycle's first reading
+    let startPct = consensus.remainingPct;
+    let baselineObservedAt = consensus.observedAt;
 
     if (sameCycle && prev) {
-      startPct = Math.max(prev.start_pct, consensus.remainingPct, 100);
       startedAt = prev.started_at;
       resetAt = consensus.resetAt ?? prev.reset_at;
-      remainingPct = Math.min(prev.remaining_pct, consensus.remainingPct);
+      // Monotonic min within the cycle, stored together with the time that minimum was read
+      const lower = pickLowerReading(
+        { pct: prev.remaining_pct, observedAt: Number(prev.observed_at) || 0 },
+        { pct: consensus.remainingPct, observedAt: consensus.observedAt },
+      );
+      remainingPct = lower.pct;
+      observedAt = lower.observedAt || consensus.observedAt;
       previousPct =
         remainingPct < prev.remaining_pct ? prev.remaining_pct : prev.previous_pct;
+      // Keep the cycle's baseline unless it predates trackingStartAt (or was never recorded). Then use the
+      // earliest reading known at/after trackingStartAt: the stored one if it qualifies, else this one.
+      const prevBaselineAt =
+        prev.baseline_observed_at !== null && prev.baseline_observed_at !== undefined
+          ? Number(prev.baseline_observed_at)
+          : null;
+      if (prevBaselineAt !== null && (trackingStartAt === null || prevBaselineAt >= trackingStartAt)) {
+        startPct = prev.start_pct;
+        baselineObservedAt = prevBaselineAt;
+      } else if (trackingStartAt !== null && Number(prev.observed_at) >= trackingStartAt) {
+        startPct = prev.remaining_pct;
+        baselineObservedAt = Number(prev.observed_at);
+      } else {
+        startPct = remainingPct;
+        // Equal readings keep the earlier time, so the cycle's value may have been first read before
+        // trackingStartAt. A report read after it that shows the same value is then the first reading since.
+        const reportedPct = {
+          "gemini-5h": parsed.gemini5hPct,
+          "gemini-weekly": parsed.geminiWeeklyPct,
+          "3p-5h": parsed.thirdParty5hPct,
+          "3p-weekly": parsed.thirdPartyWeeklyPct,
+        }[spec.id];
+        baselineObservedAt =
+          trackingStartAt !== null &&
+          observedAt < trackingStartAt &&
+          parsed.observedAt >= trackingStartAt &&
+          reportedPct !== null &&
+          Math.abs(reportedPct - remainingPct) < SAME_PCT_EPS
+            ? parsed.observedAt
+            : observedAt;
+      }
     }
 
     stmts.push(
       db
         .prepare(
           `INSERT INTO quota_pool_cycles (
-            pool, reset_at, start_pct, remaining_pct, previous_pct, started_at, observed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            pool, reset_at, start_pct, remaining_pct, previous_pct, started_at, observed_at, baseline_observed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (pool) DO UPDATE SET
             reset_at = excluded.reset_at,
             start_pct = excluded.start_pct,
             remaining_pct = excluded.remaining_pct,
             previous_pct = excluded.previous_pct,
             started_at = excluded.started_at,
-            observed_at = excluded.observed_at`,
+            observed_at = excluded.observed_at,
+            baseline_observed_at = excluded.baseline_observed_at`,
         )
         .bind(
           spec.id,
@@ -468,7 +573,8 @@ export async function upsertMemberQuotaAndCycles(
           remainingPct,
           previousPct,
           startedAt,
-          consensus.observedAt,
+          observedAt,
+          baselineObservedAt,
         ),
     );
   }
@@ -511,8 +617,49 @@ function pickConsensusPlanTier(snapshots: readonly MemberQuotaSnapshotRow[]): st
   return best;
 }
 
+/** Smallest share an auto-split member may get: manual pins must leave at least this much for each of them. */
+export const MIN_AUTO_ALLOCATION_PCT = 1;
+
+export interface AllocationOverflow {
+  /** How many points the manual pins exceed `maxPinnedPct` by (0 = valid plan). */
+  excessPct: number;
+  pinnedSumPct: number;
+  autoCount: number;
+  maxPinnedPct: number;
+}
+
+/**
+ * Checks a set of member quota settings (`null` = auto split): pins may total at most 100%,
+ * minus MIN_AUTO_ALLOCATION_PCT for every auto-split member.
+ */
+export function measureAllocationOverflow(quotaPcts: ReadonlyArray<number | null>): AllocationOverflow {
+  let pinnedSum = 0;
+  let autoCount = 0;
+  for (const raw of quotaPcts) {
+    const n = raw === null || raw === undefined ? NaN : Number(raw);
+    if (Number.isFinite(n) && n > 0) pinnedSum += Math.min(100, Math.max(0.5, n));
+    else autoCount += 1;
+  }
+  const pinnedSumPct = round1(pinnedSum);
+  const maxPinnedPct = 100 - autoCount * MIN_AUTO_ALLOCATION_PCT;
+  return {
+    excessPct: Math.max(0, round1(pinnedSumPct - maxPinnedPct)),
+    pinnedSumPct,
+    autoCount,
+    maxPinnedPct,
+  };
+}
+
+export function describeAllocationOverflow(o: AllocationOverflow): string {
+  return o.autoCount > 0
+    ? `手动指定的份额合计 ${o.pinnedSumPct}%，还要给 ${o.autoCount} 名自动均分成员各留至少 ${MIN_AUTO_ALLOCATION_PCT}%，指定合计最多 ${o.maxPinnedPct}%。请先调低已指定的份额`
+    : `手动指定的份额合计 ${o.pinnedSumPct}%，不能超过 100%`;
+}
+
 /**
  * Resolves each active member's percentage quota allocation (manual pins + automatic equal split of remainder).
+ * Pins that leave less than MIN_AUTO_ALLOCATION_PCT per auto member (only possible in data saved before the
+ * admin API validated totals) are scaled down proportionally together with the auto members' nominal share.
  */
 export function resolveMemberAllocations(members: readonly MemberRow[]): Map<string, { quotaPct: number; isCustom: boolean }> {
   const result = new Map<string, { quotaPct: number; isCustom: boolean }>();
@@ -539,9 +686,9 @@ export function resolveMemberAllocations(members: readonly MemberRow[]): Map<str
     return result;
   }
 
-  if (pinnedSum <= 100) {
+  if (round1(pinnedSum) <= 100 - auto.length * MIN_AUTO_ALLOCATION_PCT) {
     const rem = Math.max(0, 100 - pinnedSum);
-    const autoShare = auto.length > 0 ? round1(Math.max(0.1, rem / auto.length)) : 0;
+    const autoShare = auto.length > 0 ? round1(rem / auto.length) : 0;
     for (const e of entries) {
       result.set(e.id, {
         quotaPct: e.isCustom ? round1(e.pinned!) : autoShare,
@@ -570,15 +717,54 @@ export function resolveMemberAllocations(members: readonly MemberRow[]): Map<str
  */
 export function buildSharedQuotaOverview(params: {
   members: readonly MemberRow[];
+  /** Members removed from the board (active = 0). */
+  removedMembers?: readonly MemberRow[];
   snapshots: readonly MemberQuotaSnapshotRow[];
   cycles: readonly QuotaPoolCycleRow[];
   buckets: readonly UsageBucketRow[];
+  /** Every member's devices: a member is synced only once each device they used recently has. */
+  devices: readonly MemberDeviceRow[];
   dynamicRates?: DynamicRatesMap;
+  trackingStartAt: number | null;
   now: number;
 }): SharedQuotaOverview {
-  const { members, snapshots, cycles, buckets, dynamicRates, now } = params;
+  const { members, snapshots, cycles, buckets, dynamicRates, trackingStartAt, now } = params;
   const activeMemberIds = new Set(members.map((m) => m.id));
+  // Removed members can no longer sync, but what they already used this cycle is part of the official
+  // drop: keep it in the pool totals (shown as removed) instead of re-assigning it to everyone else.
+  // They are never part of coverage, member counts, or allocations.
+  const removedMembers = (params.removedMembers ?? []).filter((m) => !activeMemberIds.has(m.id));
+  const countedMemberIds = new Set([...activeMemberIds, ...removedMembers.map((m) => m.id)]);
+  // A member removed and added again gets a new id, and their client re-uploads the same local history
+  // from the same device under it: count such usage once, under the current member.
+  const bucketIdentity = (b: UsageBucketRow) => `${b.device_id}|${b.bucket_hour_ms}|${b.source}|${b.model}`;
+  const activeBucketIds = new Set(
+    buckets.filter((b) => activeMemberIds.has(b.member_id)).map(bucketIdentity),
+  );
+  const countedBuckets = buckets.filter(
+    (b) =>
+      activeMemberIds.has(b.member_id) ||
+      (countedMemberIds.has(b.member_id) && !activeBucketIds.has(bucketIdentity(b))),
+  );
   const memberNameById = new Map(members.map((m) => [m.id, m.name]));
+  const everyoneMissing: MissingSyncMember[] = members.map((m) => ({
+    memberId: m.id,
+    memberName: m.name,
+    devices: [],
+    lastSeenAt: Number(m.last_seen_at) || null,
+  }));
+  // The devices each member's sync check waits for: those seen in the last 7 days (older ones are
+  // taken as retired), or the latest one when all have gone quiet, so a member never counts as synced
+  // just because they stopped syncing. Every sync records its device, so a member without any has never synced.
+  const awaitedDevicesByMember = new Map<string, MemberDeviceRow[]>();
+  for (const m of members) {
+    const own = params.devices
+      .filter((d) => d.member_id === m.id)
+      .sort((a, b) => (Number(b.last_seen_at) || 0) - (Number(a.last_seen_at) || 0));
+    if (own.length === 0) continue;
+    const recent = own.filter((d) => (Number(d.last_seen_at) || 0) >= now - DEVICE_RETIRED_AFTER_MS);
+    awaitedDevicesByMember.set(m.id, recent.length > 0 ? recent : [own[0]!]);
+  }
   const validSnapshots = snapshots
     .filter((s) => activeMemberIds.has(s.member_id))
     .sort((a, b) => (Number(b.observed_at) || 0) - (Number(a.observed_at) || 0));
@@ -598,6 +784,7 @@ export function buildSharedQuotaOverview(params: {
       coveredMembers: 0,
       memberCount: members.length,
       missingMembers: members.map((m) => m.name),
+      missingDetails: everyoneMissing,
       pools: POOL_SPECS.map((spec) => ({
         pool: spec.id,
         label: spec.label,
@@ -607,6 +794,8 @@ export function buildSharedQuotaOverview(params: {
         consumedPct: null,
         previousPct: null,
         dropPct: null,
+        partialCycle: false,
+        baselineObservedAt: null,
         resetAt: null,
         observedAt: null,
         cycleTokens: 0,
@@ -614,6 +803,7 @@ export function buildSharedQuotaOverview(params: {
         coveredMembers: 0,
         memberCount: members.length,
         missingMembers: members.map((m) => m.name),
+        missingDetails: everyoneMissing,
         reconciliationStatus: "unconfigured",
         usdPerPct: null,
         impliedTotalPoolUsd: null,
@@ -651,7 +841,8 @@ export function buildSharedQuotaOverview(params: {
     let resetAt = consensus.resetAt;
     let observedAt = consensus.observedAt;
     let previousPct: number | null = null;
-    let startPct = 100;
+    // The stored row when it describes the current cycle (it carries the cycle's baseline reading)
+    let currentCycle: QuotaPoolCycleRow | null = null;
 
     if (storedCycle) {
       const cycleExpired = Boolean(storedCycle.reset_at && storedCycle.reset_at <= now);
@@ -659,17 +850,21 @@ export function buildSharedQuotaOverview(params: {
         remainingPct = 100;
         resetAt = null;
       } else if (remainingPct !== null && sameResetWindow(storedCycle.reset_at, resetAt)) {
-        remainingPct = Math.min(remainingPct, storedCycle.remaining_pct);
+        const lower = pickLowerReading(
+          { pct: remainingPct, observedAt: observedAt ?? 0 },
+          { pct: storedCycle.remaining_pct, observedAt: Number(storedCycle.observed_at) || 0 },
+        );
+        remainingPct = lower.pct;
+        observedAt = lower.observedAt || observedAt;
         resetAt = resetAt ?? storedCycle.reset_at;
         previousPct = storedCycle.previous_pct;
-        startPct = storedCycle.start_pct || 100;
-        observedAt = Math.max(observedAt ?? 0, storedCycle.observed_at);
+        currentCycle = storedCycle;
       } else if (remainingPct === null) {
         remainingPct = cycleExpired ? 100 : storedCycle.remaining_pct;
         resetAt = cycleExpired ? null : storedCycle.reset_at;
         previousPct = cycleExpired ? null : storedCycle.previous_pct;
-        startPct = storedCycle.start_pct || 100;
         observedAt = storedCycle.observed_at;
+        if (!cycleExpired) currentCycle = storedCycle;
       }
     }
 
@@ -679,21 +874,45 @@ export function buildSharedQuotaOverview(params: {
 
     const consumedPct =
       remainingPct !== null ? round1(Math.max(0, 100 - remainingPct)) : null;
-    const dropPct =
-      remainingPct !== null ? round1(Math.max(0, startPct - remainingPct)) : null;
 
-    // Official reset window start: [resetAt - windowMs, now]
+    // Official reset window start: [resetAt - windowMs, observedAt]
     const cycleAnchor = resetAt && resetAt > now ? resetAt : observedAt ?? now;
-    const cycleStartHourMs = Math.floor((cycleAnchor - windowMs) / HOUR_MS) * HOUR_MS;
+    const cycleStartMs = cycleAnchor - windowMs;
+    // A cycle that began before trackingStartAt (e.g. the first one after deploying) used quota we have no
+    // usage for. Only the drop since the first reading at/after trackingStartAt can be attributed, against
+    // usage from that reading's hour on. Until such a reading arrives, nothing is attributed.
+    const partialCycle =
+      trackingStartAt !== null && resetAt !== null && resetAt > now && cycleStartMs < trackingStartAt;
+    let baselineObservedAt: number | null = null;
+    let startPct: number | null = 100;
+    if (partialCycle) {
+      const storedAt = currentCycle?.baseline_observed_at;
+      // The write path picks the baseline. One from before a later-moved trackingStartAt waits for the next
+      // write to replace it.
+      if (currentCycle && storedAt !== null && storedAt !== undefined && Number(storedAt) >= trackingStartAt) {
+        baselineObservedAt = Number(storedAt);
+        startPct = Number(currentCycle.start_pct);
+      } else {
+        startPct = remainingPct;
+      }
+    }
+    const dropPct =
+      remainingPct !== null && startPct !== null ? round1(Math.max(0, startPct - remainingPct)) : null;
+    const usageStartMs = partialCycle ? (baselineObservedAt ?? trackingStartAt) : cycleStartMs;
+    const usageStartHourMs = Math.floor(usageStartMs / HOUR_MS) * HOUR_MS;
+    // remainingPct only reflects usage up to the moment it was read; anything later belongs to the
+    // next reading. Buckets are hourly, so the hour containing observedAt is kept (≤1h of slack) —
+    // dropping it would lose all usage of a cycle that started within that hour.
+    const usageEndHourMs =
+      observedAt !== null ? Math.floor(observedAt / HOUR_MS) * HOUR_MS : now + HOUR_MS;
 
-    // Aggregate same-family usage per member within [cycleStartHourMs, now]
+    // Aggregate same-family usage per member within [usageStartHourMs, usageEndHourMs]
     const perMember = new Map<string, { tokens: number; usd: number }>();
     let totalFamilyUsd = 0;
     let totalFamilyTokens = 0;
 
-    for (const b of buckets) {
-      if (!activeMemberIds.has(b.member_id)) continue;
-      if (b.bucket_hour_ms < cycleStartHourMs || b.bucket_hour_ms > now + HOUR_MS) continue;
+    for (const b of countedBuckets) {
+      if (b.bucket_hour_ms < usageStartHourMs || b.bucket_hour_ms > usageEndHourMs) continue;
       if (classifyModelFamily(b.model) !== spec.family) continue;
 
       const inp = Number(b.input_tokens) || 0;
@@ -714,23 +933,37 @@ export function buildSharedQuotaOverview(params: {
       totalFamilyUsd += usd;
     }
 
-    // Coverage check: has every active family member synced up to `observedAt` (within 2m clock skew grace)?
-    const targetSyncMs = (observedAt ?? now) - 120_000;
+    // Coverage check: has every active family member synced from each device they used recently since
+    // `observedAt`? A sync even seconds earlier may miss usage the reading already shows.
+    const targetSyncMs = observedAt ?? now;
+    const isCovered = (d: MemberDeviceRow) => {
+      const cov = Number(d.last_coverage_at) || 0;
+      return cov > 0 && cov >= targetSyncMs;
+    };
     const missingMembers: string[] = [];
+    const missingDetails: MissingSyncMember[] = [];
     let coveredMembers = 0;
     for (const m of members) {
-      const cov = Number(m.last_coverage_at ?? m.last_seen_at ?? 0) || 0;
-      if (cov > 0 && cov >= targetSyncMs) {
+      const awaited = awaitedDevicesByMember.get(m.id) ?? [];
+      const pending = awaited.filter((d) => !isCovered(d));
+      if (awaited.length > 0 && pending.length === 0) {
         coveredMembers += 1;
-      } else {
-        missingMembers.push(m.name);
+        continue;
       }
+      missingMembers.push(m.name);
+      missingDetails.push({
+        memberId: m.id,
+        memberName: m.name,
+        devices: awaited.length > 1 ? pending.map(deviceLabel) : [],
+        lastSeenAt: Math.max(0, ...pending.map((d) => Number(d.last_seen_at) || 0)) || null,
+      });
     }
 
     let reconciliationStatus: PoolReconciliationStatus;
-    if (remainingPct === null || consumedPct === null) {
+    if (remainingPct === null || dropPct === null) {
       reconciliationStatus = "unconfigured";
-    } else if (consumedPct <= 0.1) {
+    } else if (dropPct <= 0.1) {
+      // Nothing to attribute (in a partial cycle the pool may still show quota used before tracking began)
       reconciliationStatus = "idle";
     } else if (totalFamilyTokens === 0 && totalFamilyUsd === 0) {
       // Official quota dropped, yet ZERO tokens were reported by any member in this family pool!
@@ -741,21 +974,20 @@ export function buildSharedQuotaOverview(params: {
       reconciliationStatus = "reconciled";
     }
 
-    // Implied 100% total pool capacity when official consumedPct >= 0.5% and usage > 0
+    // Implied 100% total pool capacity when the attributable drop >= 0.5% and usage > 0
     let usdPerPct: number | null = null;
     let impliedTotalPoolUsd: number | null = null;
     let tokensPerPct: number | null = null;
     let impliedTotalPoolTokens: number | null = null;
-    if (consumedPct !== null && consumedPct >= 0.5 && totalFamilyUsd > 0) {
-      usdPerPct = round4(totalFamilyUsd / consumedPct);
+    if (dropPct !== null && dropPct >= 0.5 && totalFamilyUsd > 0) {
+      usdPerPct = round4(totalFamilyUsd / dropPct);
       impliedTotalPoolUsd = round2(usdPerPct * 100);
-      tokensPerPct = Math.round(totalFamilyTokens / consumedPct);
+      tokensPerPct = Math.round(totalFamilyTokens / dropPct);
       impliedTotalPoolTokens = Math.round(tokensPerPct * 100);
     }
 
-    const effectiveDrop = consumedPct ?? dropPct ?? 0;
-    const memberShares: SharedPoolMemberShare[] = [];
-    for (const m of members) {
+    const effectiveDrop = dropPct ?? 0;
+    const shareOf = (m: MemberRow, removed: boolean): SharedPoolMemberShare => {
       const u = perMember.get(m.id) ?? { tokens: 0, usd: 0 };
       const ratio =
         totalFamilyUsd > 0
@@ -763,19 +995,21 @@ export function buildSharedQuotaOverview(params: {
           : totalFamilyTokens > 0
             ? u.tokens / totalFamilyTokens
             : 0;
-      const usageSharePct = round1(ratio * 100);
-      const attributedDropPct =
-        effectiveDrop > 0 ? round1(effectiveDrop * ratio) : 0;
-
-      memberShares.push({
+      return {
         memberId: m.id,
         memberName: m.name,
         color: m.color,
         tokens: u.tokens,
         estUsd: round4(u.usd),
-        usageSharePct,
-        attributedDropPct,
-      });
+        usageSharePct: round1(ratio * 100),
+        attributedDropPct: effectiveDrop > 0 ? round1(effectiveDrop * ratio) : 0,
+        ...(removed ? { removed: true } : {}),
+      };
+    };
+    const memberShares: SharedPoolMemberShare[] = members.map((m) => shareOf(m, false));
+    for (const m of removedMembers) {
+      const u = perMember.get(m.id);
+      if (u && (u.tokens > 0 || u.usd > 0)) memberShares.push(shareOf(m, true));
     }
     memberShares.sort((a, b) => b.estUsd - a.estUsd || b.tokens - a.tokens);
 
@@ -787,7 +1021,9 @@ export function buildSharedQuotaOverview(params: {
       remainingPct,
       consumedPct,
       previousPct,
-      dropPct: effectiveDrop,
+      dropPct,
+      partialCycle,
+      baselineObservedAt,
       resetAt: resetAt && resetAt > now ? resetAt : null,
       observedAt,
       cycleTokens: totalFamilyTokens,
@@ -795,6 +1031,7 @@ export function buildSharedQuotaOverview(params: {
       coveredMembers,
       memberCount: members.length,
       missingMembers,
+      missingDetails,
       reconciliationStatus,
       usdPerPct,
       impliedTotalPoolUsd,
@@ -811,28 +1048,37 @@ export function buildSharedQuotaOverview(params: {
   let overallStatus: PoolReconciliationStatus = "unconfigured";
   let overallCovered = 0;
   let overallMissing: string[] = members.map((m) => m.name);
+  let overallMissingDetails = everyoneMissing;
 
   if (evalPools.length > 0) {
-    const worst =
-      evalPools.find((p) => p.reconciliationStatus === "unattributed") ||
-      evalPools.find((p) => p.reconciliationStatus === "pending_sync") ||
-      evalPools.find((p) => p.reconciliationStatus === "reconciled") ||
-      evalPools[0]!;
+    const status =
+      (["unattributed", "pending_sync", "reconciled"] as const).find((s) =>
+        evalPools.some((p) => p.reconciliationStatus === s),
+      ) ?? evalPools[0]!.reconciliationStatus;
+    // Pools keep their own reading time. A device counts only once it synced at/after a reading, so among
+    // pools in this status the latest reading awaits every device the others do: its list is complete.
+    const worst = evalPools
+      .filter((p) => p.reconciliationStatus === status)
+      .reduce((a, b) => ((b.observedAt ?? now) > (a.observedAt ?? now) ? b : a));
     overallStatus = worst.reconciliationStatus;
     overallCovered = worst.coveredMembers;
     overallMissing = worst.missingMembers;
+    overallMissingDetails = worst.missingDetails;
   }
 
   return {
     configured,
     planTier,
-    observedAt: latestObserved,
+    // The latest reading received. A pool's own observedAt stays at the first reading of its current
+    // value, so it can be hours old while readings keep arriving.
+    observedAt: validSnapshots[0] ? Number(validSnapshots[0].observed_at) : latestObserved,
     contributorCount: validSnapshots.length,
     latestContributorName,
     reconciliationStatus: overallStatus,
     coveredMembers: overallCovered,
     memberCount: members.length,
     missingMembers: overallMissing,
+    missingDetails: overallMissingDetails,
     pools,
   };
 }

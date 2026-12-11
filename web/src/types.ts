@@ -37,6 +37,8 @@ export interface SharedPoolMemberShare {
   estUsd: number;
   usageSharePct: number;
   attributedDropPct: number;
+  /** Removed from the board; their in-cycle usage still counts toward the pool total. */
+  removed?: boolean;
 }
 
 export type PoolReconciliationStatus =
@@ -46,15 +48,35 @@ export type PoolReconciliationStatus =
   | "pending_sync"
   | "unattributed";
 
+export interface DeviceLabel {
+  tag: string;
+  platform: string;
+}
+
+export interface MissingSyncMember {
+  memberId: string;
+  memberName: string;
+  /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
+  devices: DeviceLabel[];
+  /** When those devices last reached the board; null = never synced. */
+  lastSeenAt: number | null;
+}
+
 export interface SharedPoolStatus {
   pool: "gemini-5h" | "gemini-weekly" | "3p-5h" | "3p-weekly";
   label: string;
   family: "gemini" | "thirdParty";
   window: "5h" | "weekly";
   remainingPct: number | null;
+  /** 100 - remainingPct: everything used this cycle. */
   consumedPct: number | null;
   previousPct: number | null;
+  /** The attributable drop: equals consumedPct, except in a partial cycle (baseline reading - remainingPct). */
   dropPct: number | null;
+  /** The cycle began before trackingStartAt: only the drop since baselineObservedAt is attributed. */
+  partialCycle: boolean;
+  /** Partial cycles: when the baseline reading was taken (null until one at/after trackingStartAt arrives). */
+  baselineObservedAt: number | null;
   resetAt: number | null;
   observedAt: number | null;
   cycleTokens: number;
@@ -62,6 +84,7 @@ export interface SharedPoolStatus {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   reconciliationStatus: PoolReconciliationStatus;
   usdPerPct: number | null;
   impliedTotalPoolUsd: number | null;
@@ -80,6 +103,7 @@ export interface SharedQuotaOverview {
   coveredMembers: number;
   memberCount: number;
   missingMembers: string[];
+  missingDetails: MissingSyncMember[];
   pools: SharedPoolStatus[];
 }
 
@@ -122,7 +146,11 @@ export interface BoardMemberSummary {
   sharePct: number;
   allocatedPct: number;
   isCustomQuota: boolean;
+  /** The admin's pinned value as saved; differs from allocatedPct when over-allocated pins were scaled down. */
+  customQuotaPct: number | null;
   weeklyPoolDropSharePct: number;
+  /** Which weekly pool weeklyPoolDropSharePct comes from; null when both are 0. */
+  weeklyPoolSource: "gemini-weekly" | "3p-weekly" | null;
   personalQuotaUsedPct: number;
   topModel: { label: string; sharePct: number } | null;
   devices: MemberDeviceSummary[];

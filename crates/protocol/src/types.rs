@@ -100,6 +100,9 @@ pub struct SyncRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_quota: Option<SubscriptionQuotaReport>,
     pub buckets: Vec<HourlyBucket>,
+    /// More requests of this sync follow; the board counts the device as synced only after the last one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_batches: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,7 +144,13 @@ pub struct SharedPoolStatus {
     pub window: String,
     pub remaining_pct: Option<f64>,
     pub previous_pct: Option<f64>,
+    /// The attributable drop: everything used this cycle, except in a partial cycle (see `partial_cycle`).
     pub drop_pct: Option<f64>,
+    /// The cycle began before the board's tracking start: `drop_pct` covers only the drop since
+    /// `baseline_observed_at`, the first reading after the start (None until it arrives).
+    #[serde(default)]
+    pub partial_cycle: bool,
+    pub baseline_observed_at: Option<i64>,
     pub reset_at: Option<i64>,
     pub observed_at: Option<i64>,
     #[serde(default)]
