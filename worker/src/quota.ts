@@ -178,6 +178,8 @@ export interface MissingSyncMember {
   memberName: string;
   /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
   devices: DeviceLabel[];
+  /** When those devices (or the member, before devices were recorded) last reached the board; null = never. */
+  lastSeenAt: number | null;
 }
 
 export function deviceLabel(d: Pick<MemberDeviceRow, "device_id" | "platform">): DeviceLabel {
@@ -749,6 +751,7 @@ export function buildSharedQuotaOverview(params: {
     memberId: m.id,
     memberName: m.name,
     devices: [],
+    lastSeenAt: Number(m.last_seen_at) || null,
   }));
   // The devices each member's sync check waits for: those seen in the last 7 days (older ones are
   // taken as retired), or the latest one when all have gone quiet, so a member never counts as synced
@@ -957,6 +960,10 @@ export function buildSharedQuotaOverview(params: {
         memberId: m.id,
         memberName: m.name,
         devices: awaited.length > 1 ? pending.map(deviceLabel) : [],
+        lastSeenAt:
+          awaited.length > 0
+            ? Math.max(...pending.map((d) => Number(d.last_seen_at) || 0)) || null
+            : Number(m.last_seen_at) || null,
       });
     }
 

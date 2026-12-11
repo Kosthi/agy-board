@@ -1105,7 +1105,12 @@ interface BoardView {
     coveredMembers: number;
     memberCount: number;
     missingMembers: string[];
-    missingDetails: Array<{ memberId: string; memberName: string; devices: Array<{ tag: string; platform: string }> }>;
+    missingDetails: Array<{
+      memberId: string;
+      memberName: string;
+      devices: Array<{ tag: string; platform: string }>;
+      lastSeenAt: number | null;
+    }>;
   };
 }
 
@@ -1557,6 +1562,7 @@ describe("per-device sync coverage", () => {
             { tag: "#c3d4", platform: "Windows" },
             { tag: "#a1b2", platform: "macOS" },
           ],
+          lastSeenAt: t0 + MIN,
         },
       ]);
 
@@ -1565,12 +1571,20 @@ describe("per-device sync coverage", () => {
       await syncAs(env, alice, { deviceId: "alice-mac-a1b2", platform: "macOS" });
       sq = (await boardFor(env, bob)).sharedQuota;
       expect(sq.missingDetails).toEqual([
-        { memberId: alice.id, memberName: "Alice", devices: [{ tag: "#c3d4", platform: "Windows" }] },
+        {
+          memberId: alice.id,
+          memberName: "Alice",
+          devices: [{ tag: "#c3d4", platform: "Windows" }],
+          lastSeenAt: t0 + MIN,
+        },
       ]);
 
       // Windows sends the first part of a split sync, then syncs logged into another account: neither counts
       await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", moreBatches: true });
-      expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
+      sq = (await boardFor(env, bob)).sharedQuota;
+      expect(sq.missingMembers).toEqual(["Alice"]);
+      // A sync that does not count still shows the device as active
+      expect(sq.missingDetails[0]?.lastSeenAt).toBe(t0 + 11 * MIN);
       await syncAs(env, alice, { deviceId: "alice-win-c3d4", platform: "Windows", emailHash: otherAccount });
       expect((await boardFor(env, bob)).sharedQuota.missingMembers).toEqual(["Alice"]);
 
@@ -1601,8 +1615,8 @@ describe("per-device sync coverage", () => {
       let sq = (await boardFor(env, bob)).sharedQuota;
       expect(sq).toMatchObject({ reconciliationStatus: "pending_sync", coveredMembers: 1, memberCount: 3 });
       expect(sq.missingDetails).toEqual([
-        { memberId: dave.id, memberName: "Dave", devices: [] },
-        { memberId: carol.id, memberName: "Carol", devices: [] },
+        { memberId: dave.id, memberName: "Dave", devices: [], lastSeenAt: t0 - 8 * DAY },
+        { memberId: carol.id, memberName: "Carol", devices: [], lastSeenAt: null },
       ]);
 
       // Dave syncs from a new machine: his old one now counts as retired

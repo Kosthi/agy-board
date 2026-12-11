@@ -7,6 +7,7 @@ import type {
   BoardPeriod,
   CreateMemberResponse,
   GuideOsTab,
+  MissingSyncMember,
   SharedPoolStatus,
   SortField,
   SourceFilter,
@@ -94,6 +95,55 @@ function formatResetClockHint(resetAt: number | null, includeDate: boolean): str
   const mo = String(d.getMonth() + 1).padStart(2, "0");
   const da = String(d.getDate()).padStart(2, "0");
   return `${mo}/${da} ${hh}:${mm}`;
+}
+
+/** A member who synced this recently is probably mid-session and will sync again soon. */
+const RECENTLY_ACTIVE_MS = 30 * 60_000;
+
+/**
+ * Who the sync check still waits for, grouped by what is likely going on: active recently (a sync
+ * should follow soon), quiet for a while (if they have not used it since, none of their usage is
+ * missing), and never synced.
+ */
+function describePendingSync(missing: MissingSyncMember[], now: number, zh: boolean): string {
+  const lang = zh ? "zh" : "en";
+  const name = (d: MissingSyncMember, withAge: boolean) => {
+    const notes = [
+      d.devices.map((x) => `${x.platform} ${x.tag}`).join(zh ? "、" : ", "),
+      withAge ? formatRelativeAgo(d.lastSeenAt, now, lang) : "",
+    ].filter(Boolean);
+    if (notes.length === 0) return d.memberName;
+    return zh ? `${d.memberName}（${notes.join(" · ")}）` : `${d.memberName} (${notes.join(" · ")})`;
+  };
+  const names = (ds: MissingSyncMember[], withAge: boolean) => {
+    const shown = ds.slice(0, 3).map((d) => name(d, withAge)).join(zh ? "、" : ", ");
+    return ds.length > 3 ? (zh ? `${shown} 等 ${ds.length} 人` : `${shown} +${ds.length - 3}`) : shown;
+  };
+  // Chinese text keeps a space after a Latin name, but none after a full-width bracket
+  const gap = (s: string) => (s.endsWith("）") ? "" : " ");
+  const recent = missing.filter((d) => d.lastSeenAt !== null && now - d.lastSeenAt < RECENTLY_ACTIVE_MS);
+  const quiet = missing.filter((d) => d.lastSeenAt !== null && now - d.lastSeenAt >= RECENTLY_ACTIVE_MS);
+  const never = missing.filter((d) => d.lastSeenAt === null);
+  const parts: string[] = [];
+  if (recent.length > 0) {
+    const s = names(recent, false);
+    parts.push(zh ? `${s}${gap(s)}刚活跃过，等待同步` : `Waiting for ${s}, active recently`);
+  }
+  if (quiet.length > 0) {
+    const s = names(quiet, true);
+    parts.push(
+      zh
+        ? `${s}${gap(s)}有一段时间没同步，如果之后没再用，就没有漏掉的用量`
+        : `${s} not synced for a while — if unused since, none of their usage is missing`,
+    );
+  }
+  if (never.length > 0) {
+    const s = names(never, false);
+    parts.push(zh ? `${s}${gap(s)}还没同步过` : `${s} never synced`);
+  }
+  if (parts.length === 0) return zh ? "等待成员同步" : "Waiting for members to sync";
+  // Names keep their own case: only the "Waiting for" group starts with a fixed word
+  return parts.join(zh ? "；" : "; ");
 }
 
 /** "Gemini 周" / "Claude 5h" style pool name for inline notes. */
@@ -1026,22 +1076,8 @@ export function renderApp(state: UiState): string {
       ? "官方周限额已有消耗，但未收到同模型池本地会话（请检查漏装客户端的设备）"
       : "Official pool dropped with 0 reported tokens; check for unsynced devices";
   } else if (sq.reconciliationStatus === "pending_sync") {
-    // Name the devices when only some of a member's machines have synced since the reading
-    const missingNames = sq.missingDetails
-      .slice(0, 2)
-      .map((d) =>
-        d.devices.length > 0
-          ? `${d.memberName}${zh ? "（" : " ("}${d.devices
-              .map((x) => `${x.platform} ${x.tag}`)
-              .join(zh ? "、" : ", ")}${zh ? "）" : ")"}`
-          : d.memberName,
-      )
-      .join(zh ? "、" : ", ");
     statusBadge = `<span class="ntag ntag-warn">${zh ? `⏳ 待核对 (${sq.coveredMembers}/${sq.memberCount} 已对齐)` : `Pending (${sq.coveredMembers}/${sq.memberCount})`}</span>`;
-    const who = missingNames || (zh ? "离线成员" : "members");
-    reconciliationSub = zh
-      ? `等待 ${who}${who.endsWith("）") ? "" : " "}同步至额度采样点后完成 100% 核对`
-      : `Waiting for ${who} to sync up to quota timestamp`;
+    reconciliationSub = describePendingSync(sq.missingDetails, now, zh);
   } else if (sq.reconciliationStatus === "idle") {
     // In a cycle that began before tracking start, "idle" means no drop since then, not a full pool
     const evalUiPools = [gw, tpw].some((p) => p?.remainingPct !== null && p?.remainingPct !== undefined)

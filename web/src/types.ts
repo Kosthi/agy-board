@@ -58,6 +58,8 @@ export interface MissingSyncMember {
   memberName: string;
   /** The member's devices still to sync; listed only when more than one of their devices is awaited. */
   devices: DeviceLabel[];
+  /** When those devices (or the member, before devices were recorded) last reached the board; null = never. */
+  lastSeenAt: number | null;
 }
 
 export interface SharedPoolStatus {
